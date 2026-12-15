@@ -1224,6 +1224,13 @@ function linkAll(stored: StoredRelation[], linker: Linker, warnings: ScanWarning
   const out: Link[] = [];
   for (const s of stored) {
     const r = s.raw;
+    if (r.speculative) {
+      // Either end may be the uncertain one (one-to-many relations are flipped before linking).
+      const ends = [r.from, r.to].map((ref) => speculativeEnd(linker, ref, s.kind));
+      if (!ends[0] || !ends[1]) continue;
+      out.push(newLink(s, ends[0], ends[1], false));
+      continue;
+    }
     const from = linker.resolve(r.from, s.kind);
     if (!from) {
       warnings.push({
@@ -1240,23 +1247,7 @@ function linkAll(stored: StoredRelation[], linker: Linker, warnings: ScanWarning
     const guessedTarget = !!to && linker.guessed;
     to ??= linker.external(r.to, s.kind, r.toColumns, from);
     if (!to) continue;
-    const link: Link = {
-      from,
-      to,
-      fromColumns: [...r.fromColumns],
-      toColumns: [...r.toColumns],
-      cardinality: r.cardinality === 'one-to-many' ? 'many-to-one' : r.cardinality,
-      kind: r.kind === 'orm' ? 'orm' : 'foreign-key',
-      name: r.name,
-      onDelete: r.onDelete,
-      onUpdate: r.onUpdate,
-      explicitOptional: r.optional,
-      sources: [s.kind],
-      source: r.source ? { ...r.source } : undefined,
-      refs: [],
-      guessedTarget,
-    };
-    addRef(link.refs!, r.source);
+    const link = newLink(s, from, to, guessedTarget);
     if (link.cardinality === 'many-to-many' && r.through) {
       link.through = linker.resolve(r.through, s.kind, from);
       link.throughName = link.through?.name ?? r.through.name ?? (r.through.model ? shortName(r.through.model) : undefined);
@@ -1264,6 +1255,36 @@ function linkAll(stored: StoredRelation[], linker: Linker, warnings: ScanWarning
     out.push(link);
   }
   return out;
+}
+
+function newLink(s: StoredRelation, from: WEntity, to: WEntity, guessedTarget: boolean): Link {
+  const r = s.raw;
+  const link: Link = {
+    from,
+    to,
+    fromColumns: [...r.fromColumns],
+    toColumns: [...r.toColumns],
+    cardinality: r.cardinality === 'one-to-many' ? 'many-to-one' : r.cardinality,
+    kind: r.kind === 'orm' ? 'orm' : 'foreign-key',
+    name: r.name,
+    onDelete: r.onDelete,
+    onUpdate: r.onUpdate,
+    explicitOptional: r.optional,
+    sources: [s.kind],
+    source: r.source ? { ...r.source } : undefined,
+    refs: [],
+    guessedTarget,
+  };
+  addRef(link.refs!, r.source);
+  return link;
+}
+
+/** End of a `speculative` relation: only a model of the same source kind counts (no name guessing, no placeholder). */
+function speculativeEnd(linker: Linker, ref: EntityRef, kind: SourceKind): WEntity | undefined {
+  if (!ref.model) return undefined;
+  const hit = linker.model(ref.model, kind, ref.name, normalizeSchema(ref.schema));
+  const m = shortName(ref.model);
+  return hit && hit.models.some((t) => t.kind === kind && same(t.name, m)) ? hit : undefined;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────────────────────

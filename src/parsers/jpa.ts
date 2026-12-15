@@ -38,7 +38,8 @@ function isWs(ch: string | undefined): boolean {
 // Type discovery
 // ─────────────────────────────────────────────────────────────────────────────────────────────
 
-interface TypeDecl {
+/** A class / interface / enum / object / record declaration (also used by the Room parser). */
+export interface TypeDecl {
   name: string;
   keyword: string;
   isEnum: boolean;
@@ -53,7 +54,7 @@ interface TypeDecl {
 }
 
 /** Finds every type declaration (class / interface / enum / object / record) at any nesting. */
-function discoverTypes(code: Code, lang: Lang): TypeDecl[] {
+export function discoverTypes(code: Code, lang: Lang): TypeDecl[] {
   const out: TypeDecl[] = [];
   walkTypes(code, 0, code.masked.length, lang, out);
   return out;
@@ -267,16 +268,19 @@ function stripAngles(s: string): string {
 // Field / property extraction
 // ─────────────────────────────────────────────────────────────────────────────────────────────
 
-interface FieldInfo {
+/** A field (Java) or property (Kotlin) of a type declaration (also used by the Room parser). */
+export interface FieldInfo {
   name: string;
   type: string;
   annotations: JvmAnnotation[];
   modifiers: string;
   initializer?: string;
   memberStart: number;
+  /** Kotlin only: offset just after the property's type / initializer (accessors may follow). */
+  propEnd?: number;
 }
 
-function collectFields(code: Code, decl: TypeDecl, lang: Lang): FieldInfo[] {
+export function collectFields(code: Code, decl: TypeDecl, lang: Lang): FieldInfo[] {
   if (lang === 'kotlin') {
     const out: FieldInfo[] = [];
     if (decl.ctorOpen >= 0) out.push(...kotlinCtorProps(code, decl.ctorOpen));
@@ -1035,6 +1039,7 @@ function defaultLiteral(init: string | undefined): string | undefined {
 function detect(file: SourceFile): boolean {
   const t = file.text;
   if (/\borg\.jetbrains\.exposed\b/.test(t)) return false; // Exposed Kotlin DSL – not JPA
+  if (/\b(?:androidx|android\.arch\.persistence)\.room\b/.test(t)) return false; // Android Room – see room.ts
   if (/@Entity\b/.test(t) || /@MappedSuperclass\b/.test(t) || /@Embeddable\b/.test(t)) return true;
   if (/@Table\b/.test(t) && (/\b(?:jakarta|javax)\.persistence\b/.test(t) || /org\.springframework\.data\.relational/.test(t))) return true;
   if (/@MappedCollection\b/.test(t) && /@Id\b/.test(t)) return true;

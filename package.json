@@ -384,7 +384,7 @@
       },
       {
         "view": "dbnext.schema",
-        "contents": "No database schema was detected in this workspace.\nDBNext understands SQL/migrations, DBML, Prisma, TypeORM, MikroORM, Drizzle, Sequelize, Mongoose, Knex, Kysely, Django, SQLAlchemy/Alembic, SQLModel, Rails, Laravel, Doctrine, GORM, JPA/Hibernate, Liquibase, EF Core, Ecto, Diesel, Convex, Gel (EdgeDB), Atlas HCL, Piccolo and Pony ORM.\n[Rescan Workspace](command:dbnext.rescan)\n[Show Scan Log](command:dbnext.showLog)",
+        "contents": "No database schema was detected in this workspace.\nDBNext understands SQL/migrations, DBML, Prisma, TypeORM, MikroORM, Drizzle, Sequelize, Mongoose, Knex, Kysely, Django, SQLAlchemy/Alembic, SQLModel, Rails, Laravel, Doctrine, GORM, JPA/Hibernate, Liquibase, EF Core, Ecto, Diesel, Convex, Gel (EdgeDB), Atlas HCL, Piccolo, Pony ORM, Android Room, Core Data, SwiftData and Drift.\n[Rescan Workspace](command:dbnext.rescan)\n[Show Scan Log](command:dbnext.showLog)",
         "when": "workbenchState != empty && dbnext.state == empty"
       },
       {
@@ -555,7 +555,11 @@
               "gel",
               "atlas",
               "piccolo",
-              "pony"
+              "pony",
+              "room",
+              "coredata",
+              "swiftdata",
+              "drift"
             ]
           },
           "default": [],

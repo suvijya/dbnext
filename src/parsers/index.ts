@@ -46,6 +46,10 @@ import { gelParser } from './gel';
 import { atlasParser } from './atlas';
 import { piccoloParser } from './piccolo';
 import { ponyParser } from './pony';
+import { roomParser } from './room';
+import { coredataParser } from './coredata';
+import { swiftdataParser } from './swiftdata';
+import { driftParser } from './drift';
 
 export const parsers: readonly SchemaParser[] = [
   // Schema languages and migrations
@@ -93,6 +97,11 @@ export const parsers: readonly SchemaParser[] = [
   atlasParser,
   piccoloParser,
   ponyParser,
+  // Mobile
+  roomParser,
+  coredataParser,
+  swiftdataParser,
+  driftParser,
 ];
 
 export const registry: ParserRegistry = { parsers, engines: engineDetector };

@@ -53,6 +53,10 @@ export const SOURCE_KINDS = [
   'atlas',
   'piccolo',
   'pony',
+  'room',
+  'coredata',
+  'swiftdata',
+  'drift',
 ] as const;
 
 /** Technology a schema definition was read from. Also used by the `dbnext.disabledSources` setting. */
@@ -97,6 +101,10 @@ export const SOURCE_LABELS: Readonly<Record<SourceKind, string>> = {
   atlas: 'Atlas HCL',
   piccolo: 'Piccolo',
   pony: 'Pony ORM',
+  room: 'Android Room',
+  coredata: 'Core Data',
+  swiftdata: 'SwiftData',
+  drift: 'Drift',
 };
 
 export const ENGINE_IDS = [
@@ -478,6 +486,13 @@ export interface RawRelation {
   /** ORM only: name of the navigation property / field that declares the association on `from`'s class. */
   navigation?: string;
   source: SourceRef;
+  /**
+   * The association was guessed from a property type the parser cannot see (declared in another
+   * file), which may be a value type rather than a model (SwiftData `var team: Team?` where `Team`
+   * could be a Codable struct). It is kept only when both ends resolve to models of the same source
+   * kind; otherwise it is dropped silently instead of creating an external placeholder.
+   */
+  speculative?: boolean;
 }
 
 export interface RawEnum {
