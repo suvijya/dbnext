@@ -8,6 +8,7 @@ import { globGroup, includePatterns, type ParserRegistry } from '../core/scan';
 import { CACHE_SETTINGS, SCAN_SETTINGS, readConfig, type DbNextConfig } from './config';
 import { savePngFile, saveSvgFile, writeMarkdown } from './exporter';
 import { WORKING_TREE, pickComparison, scanAtRef } from './gitRef';
+import { SchemaHistory } from './history';
 import { Log } from './log';
 import { NotesStore } from './notesStore';
 import { ViewsStore } from './viewsStore';
@@ -75,6 +76,7 @@ export class Controller implements MapHost, vscode.Disposable {
   private watcher: vscode.FileSystemWatcher | undefined;
   private watcherGlob = '';
   private initialDone = false;
+  private readonly history: SchemaHistory;
   private readonly disposables: vscode.Disposable[] = [];
 
   constructor(
@@ -86,7 +88,9 @@ export class Controller implements MapHost, vscode.Disposable {
     this.excluded = excludeMatcher(this.config);
     this.scanner = new Scanner(registry, this.log);
     this.treeView = vscode.window.createTreeView('dbnext.schema', { treeDataProvider: this.tree, showCollapseAll: true });
+    this.history = new SchemaHistory({ host: this, scanner: this.scanner, registry, log: this.log });
     this.disposables.push(
+      this.history,
       this.log,
       this.tree,
       this.treeView,
@@ -151,7 +155,13 @@ export class Controller implements MapHost, vscode.Disposable {
       reg('dbnext.compareWithRef', () => this.compareWithRef()),
       reg('dbnext.copyDiffMarkdown', () => this.copyDiffMarkdown()),
       reg('dbnext.revealEntity', (id?: unknown) => this.revealEntity(id)),
+      reg('dbnext.showHistory', () => this.history.show()),
     ];
+  }
+
+  /** MapHost: webview messages the panel does not route itself (schema history). */
+  receiveOther(message: { type?: unknown; [key: string]: unknown }, panel: MapPanel): void {
+    this.history.handle(message, panel);
   }
 
   openMap(entityId?: string): void {

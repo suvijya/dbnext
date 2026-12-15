@@ -28,6 +28,7 @@ import { SidePanel } from './sidePanel';
 import { Overlays } from './overlays';
 import { DiffView } from './diffView';
 import { buildSearchItems, matchedEntityIds, search, type SearchItem } from './search';
+import { TimeMachine } from './timeline';
 
 interface Pos {
   x: number;
@@ -70,6 +71,16 @@ class App {
     onCopyMarkdown: () => post({ type: 'copyDiffMarkdown' }),
     onClose: () => this.diffView.hide(),
   });
+  private readonly timeMachine: TimeMachine;
+  /** Set while a historical snapshot is drawn: the live state to restore ("Back to now"). */
+  private historyStash: {
+    model: SchemaModel | null;
+    positions: UiState['positions'];
+    viewport: UiState['viewport'];
+    selection: string | null;
+    /** A live model that arrived meanwhile; applied on return. */
+    pending: Extract<HostMessage, { type: 'model' }> | null;
+  } | null = null;
 
   constructor(root: HTMLElement) {
     this.state = sanitizeUiState(vscode.getState());
@@ -131,6 +142,14 @@ class App {
       onManualMove: (positions) => this.onManualMove(positions),
     });
 
+    this.timeMachine = new TimeMachine(stage, this.diagram, {
+      show: (model, actual) => this.showHistory(model, actual),
+      livePositions: () => ({ ...this.state.positions, ...this.manual }),
+      resized: () => this.diagram.resize(),
+    });
+    stage.append(this.timeMachine.strip, this.timeMachine.banner);
+    this.toolbar.addControl(this.timeMachine.toolbarButton);
+
     this.applyPanelVisibility();
     this.bindGlobalKeys();
     window.addEventListener('resize', () => this.diagram.resize());
@@ -139,6 +158,10 @@ class App {
   // ── Messaging ──────────────────────────────────────────────────────────────────────────────────
 
   handleMessage(m: HostMessage): void {
+    if (m.type === 'model' && this.historyStash) {
+      this.historyStash.pending = m; // drawn when the user returns to the live model
+      return;
+    }
     if (m.type === 'status') {
       this.overlays.update(m.status, m.message, !!this.model);
     } else if (m.type === 'model') {
@@ -162,10 +185,13 @@ class App {
       this.focusEntity(m.entityId);
     } else if (m.type === 'diff') {
       this.diffView.show(m.diff, m.base, m.head);
+    } else if (m.type === 'history') {
+      this.timeMachine.onEvent(m.event);
     }
   }
 
   private onNotesEdited(notes: Notes): void {
+    if (this.historyStash) return this.sidePanel.setNotes(this.notes); // read-only while viewing history
     this.notes = notes;
     post({ type: 'saveNotes', notes });
     this.refreshNotes();
@@ -235,12 +261,13 @@ class App {
     const heavy = graph.entities.length > PROGRESS_THRESHOLD && missing.length > 0;
 
     const finish = (): void => {
-      const positions = this.placePositions(graph, metrics, existing);
+      const positions = this.historyStash ? this.timeMachine.place(graph, metrics) : this.placePositions(graph, metrics, existing);
       this.diagram.setGraph(graph, metrics, positions, {
         accentClassOf: (id) => this.accentOf(id),
         nameOf: (id) => this.nameOf(id),
         notes: this.notes,
       });
+      this.timeMachine.decorate(this.diagram.svgRoot);
       this.afterRender(opts);
       this.overlays.setBusy(null);
     };
@@ -266,8 +293,8 @@ class App {
     this.firstModel = false;
     this.updateNotice();
 
-    // Persist the computed layout so a reload keeps the same arrangement.
-    this.state.positions = this.diagram.allPositions();
+    // Persist the computed layout so a reload keeps the same arrangement (not a historical one).
+    if (!this.historyStash) this.state.positions = this.diagram.allPositions();
     this.toolbar.setZoom(this.diagram.getViewport().scale);
 
     // Restore / re-apply selection.
@@ -453,6 +480,7 @@ class App {
   }
 
   private relayout(): void {
+    if (this.historyStash) return; // the saved layout is not edited while viewing history
     this.manual = {};
     this.state.positions = {};
     this.clearSaveLayout();
@@ -504,7 +532,7 @@ class App {
   }
 
   private saveView(name: string): void {
-    if (!this.model || !this.visible) return;
+    if (!this.model || !this.visible || this.historyStash) return;
     const ids = this.diagram.visibleEntityIds();
     if (!ids.length) return;
     const views = [...this.views.filter((v) => v.name.toLowerCase() !== name.toLowerCase()), { name, entities: ids }];
@@ -515,6 +543,7 @@ class App {
   }
 
   private deleteView(name: string): void {
+    if (this.historyStash) return;
     const views = this.views.filter((v) => v.name !== name);
     post({ type: 'saveViews', views });
     this.setViews(views);
@@ -542,6 +571,7 @@ class App {
   // ── Manual move / persistence ──────────────────────────────────────────────────────────────────
 
   private onManualMove(positions: Record<string, Pos>): void {
+    if (this.historyStash) return; // moved for a look only; never saved over the live layout
     this.manual = { ...this.manual, ...positions };
     for (const [id, p] of Object.entries(positions)) this.state.positions[id] = p;
     this.scheduleSaveLayout();
@@ -568,6 +598,54 @@ class App {
       this.persistTimer = 0;
       vscode.setState(this.state);
     }, 300);
+  }
+
+  // ── Schema history ───────────────────────────────────────────────────────────────────────────
+
+  /**
+   * Draws a historical snapshot (composed by the TimeMachine) instead of the live model, or - with
+   * `null` - returns to the live model with its viewport, selection and layout as they were.
+   */
+  private showHistory(model: SchemaModel | null, actual?: SchemaModel): void {
+    if (model) {
+      this.historyStash ??= {
+        model: this.model,
+        positions: { ...this.state.positions },
+        viewport: this.diagram.getViewport(),
+        selection: this.state.selection,
+        pending: null,
+      };
+      this.setDisplayModel(model, actual);
+      if (this.state.selection && !this.entitiesById.has(this.state.selection)) this.state.selection = null;
+      this.rebuild({ reason: 'filters' });
+      return;
+    }
+    const stash = this.historyStash;
+    if (!stash) return;
+    this.historyStash = null;
+    this.state.positions = stash.positions;
+    this.state.selection = stash.selection;
+    if (stash.pending) this.handleMessage(stash.pending);
+    else if (stash.model) {
+      this.setDisplayModel(stash.model);
+      this.rebuild({ reason: 'filters' });
+    }
+    if (stash.viewport) {
+      this.diagram.setViewport(stash.viewport);
+      this.state.viewport = stash.viewport;
+      this.toolbar.setZoom(stash.viewport.scale);
+    }
+  }
+
+  /**
+   * Swaps the model everything reads from (diagram, search) without touching saved state. The side
+   * panel gets `panelModel` when given, so its counts leave out the ghosts of removed tables.
+   */
+  private setDisplayModel(model: SchemaModel, panelModel = model): void {
+    this.model = model;
+    this.entitiesById = new Map(model.entities.map((e) => [e.id, e]));
+    this.searchItems = buildSearchItems(model.entities);
+    this.sidePanel.setModel(panelModel);
   }
 
   // ── Helpers ──────────────────────────────────────────────────────────────────────────────────

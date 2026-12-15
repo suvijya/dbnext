@@ -192,6 +192,12 @@
         "command": "dbnext.showLog",
         "title": "Show Scan Log",
         "category": "DBNext"
+      },
+      {
+        "command": "dbnext.showHistory",
+        "title": "Show Schema History",
+        "category": "DBNext",
+        "icon": "$(history)"
       }
     ],
     "viewsContainers": {
@@ -311,6 +317,10 @@
         {
           "command": "dbnext.openSource",
           "when": "false"
+        },
+        {
+          "command": "dbnext.showHistory",
+          "when": "!isWeb && isWorkspaceTrusted"
         }
       ]
     },
@@ -430,6 +440,13 @@
           "type": "boolean",
           "default": false,
           "description": "Rewrite the Markdown DB map file automatically after every scan (only if it already exists or was exported once)."
+        },
+        "dbnext.history.maxCommits": {
+          "type": "number",
+          "default": 30,
+          "minimum": 2,
+          "maximum": 200,
+          "description": "Number of schema-changing commits shown by \"DBNext: Show Schema History\" (the timeline under the DB Map). Read from the local git history only; nothing is fetched."
         }
       }
     }

@@ -204,6 +204,11 @@ export class Toolbar {
 
   // ── Public updates ───────────────────────────────────────────────────────────────────────────
 
+  /** Adds a control owned by another component (e.g. the schema history toggle) before the rescan / panel buttons. */
+  addControl(control: HTMLElement): void {
+    this.el.insertBefore(control, this.el.querySelector('.tb-end'));
+  }
+
   setZoom(scale: number): void {
     this.zoomLabel.textContent = `${Math.round(scale * 100)}%`;
   }

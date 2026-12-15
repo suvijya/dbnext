@@ -30,9 +30,19 @@
     '--vscode-descriptionForeground': '#ffffff', '--vscode-input-background': '#000000',
     '--vscode-input-foreground': '#ffffff', '--vscode-list-hoverBackground': '#000000',
   };
-  const vars = q.get('theme') === 'hc' ? hc : dark;
+  // Light+ (?theme=light).
+  const light = {
+    ...dark, '--vscode-foreground': '#616161', '--vscode-editor-foreground': '#000000',
+    '--vscode-editor-background': '#ffffff', '--vscode-editorWidget-background': '#f3f3f3',
+    '--vscode-panel-border': '#80808059', '--vscode-focusBorder': '#0090f1',
+    '--vscode-descriptionForeground': '#717171', '--vscode-input-background': '#ffffff',
+    '--vscode-input-foreground': '#616161', '--vscode-list-hoverBackground': '#e8e8e8',
+    '--vscode-textLink-foreground': '#006ab1',
+  };
+  const theme = q.get('theme');
+  const vars = theme === 'hc' ? hc : theme === 'light' ? light : dark;
   for (const k in vars) document.documentElement.style.setProperty(k, vars[k]);
-  document.documentElement.classList.add(q.get('theme') === 'hc' ? 'vscode-high-contrast' : 'vscode-dark');
+  document.documentElement.classList.add(theme === 'hc' ? 'vscode-high-contrast' : theme === 'light' ? 'vscode-light' : 'vscode-dark');
   document.body.style.margin = '0';
 
   // ── model builders ───────────────────────────────────────────────────────────────────────────

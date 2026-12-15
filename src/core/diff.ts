@@ -166,7 +166,8 @@ function diffEntities(base: SchemaModel, head: SchemaModel): EntityChange[] {
   return out.sort(byKindThenName);
 }
 
-function relationKey(r: Relation): string {
+/** Stable relation identity across models (relation ids are not): `from(sorted cols)->to`. */
+export function relationKey(r: Relation): string {
   const cols = [...r.fromColumns].sort().join(',');
   return `${r.from}(${cols})->${r.to}`;
 }

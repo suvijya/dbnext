@@ -25,6 +25,8 @@ export interface MapHost {
   copyMermaid(entityIds?: string[]): Promise<void>;
   saveSvg(svg: string): Promise<void>;
   copyDiffMarkdown(): Promise<void>;
+  /** Webview messages the panel does not handle itself (e.g. schema history); `message` is unvalidated. */
+  receiveOther?(message: { type?: unknown; [key: string]: unknown }, panel: MapPanel): void;
 }
 
 export interface ShowOptions {
@@ -132,6 +134,15 @@ export class MapPanel implements vscode.Disposable {
     else this.pendingDiff = message;
   }
 
+  /** Posts a message to the webview (dropped once the panel is closed). */
+  send(message: HostMessage): void {
+    if (!this.disposed) this.post(message);
+  }
+
+  get isDisposed(): boolean {
+    return this.disposed;
+  }
+
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
@@ -226,6 +237,8 @@ export class MapPanel implements vscode.Disposable {
           void this.host.saveSvg(m.svg);
         }
         break;
+      default:
+        this.host.receiveOther?.(m, this);
     }
   }
 
