@@ -587,8 +587,9 @@ function scalarSql(t: LogicalType, dialect: SqlDialect, options: SqlTypeOptions)
   }
 }
 
+/** MySQL string literal: MySQL also reads backslashes as escapes (unless NO_BACKSLASH_ESCAPES is set). */
 function sqlString(v: string): string {
-  return `'${v.replace(/'/g, "''")}'`;
+  return `'${v.replace(/\\/g, '\\\\').replace(/'/g, "''")}'`;
 }
 
 /**

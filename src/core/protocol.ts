@@ -4,6 +4,7 @@
  */
 
 import type { SchemaDiff } from './diff';
+import type { SqlDialect } from './logicalType';
 import type { SchemaModel, SourceRef } from './model';
 import type { Notes } from './notes';
 import type { SavedView } from './views';
@@ -76,4 +77,6 @@ export type WebviewMessage =
   /** Base64 PNG data rasterised from the SVG export. */
   | { type: 'savePng'; data: string }
   | { type: 'copyDiffMarkdown' }
-  | { type: 'showLog' };
+  | { type: 'showLog' }
+  /** Copies the migration SQL of the diff shown; `auto` uses the detected dialect. */
+  | { type: 'copyDiffMigration'; dialect?: SqlDialect | 'auto' };

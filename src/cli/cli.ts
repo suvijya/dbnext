@@ -3,6 +3,8 @@
  * extension) and prints / writes the result. Node only; never imported by the extension bundles.
  *
  *   dbnext scan <dir> [--format md|mermaid|dbml|plantuml|json] [--out file]
+ *   dbnext sql <dir> [--dialect …] [--out file]                      (src/cli/sql.ts)
+ *   dbnext diff <dirA> <dirB> [--format md|sql|json] [--exit-code]   (src/cli/diff.ts)
  */
 
 import { mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
@@ -13,6 +15,8 @@ import type { EngineHint, FileResult, SchemaModel } from '../core/model';
 import { buildModel } from '../core/resolve';
 import { DEFAULT_EXCLUDES, decodeText, globToRegExp, includePatterns, parseFile } from '../core/scan';
 import { registry } from '../parsers';
+import { diffCommand } from './diff';
+import { sqlCommand } from './sql';
 
 const FORMATS = ['md', 'mermaid', 'dbml', 'plantuml', 'json'] as const;
 type Format = (typeof FORMATS)[number];
@@ -20,6 +24,8 @@ type Format = (typeof FORMATS)[number];
 const MAX_FILE_BYTES = 2048 * 1024;
 const SKIP_DIRS = new Set(['.git', 'node_modules']);
 const USAGE = `Usage: dbnext scan <dir> [--format md|mermaid|dbml|plantuml|json] [--out file]
+       dbnext sql <dir> [--dialect postgresql|mysql|sqlite|sqlserver] [--out file]
+       dbnext diff <dirA> <dirB> [--format md|sql|json] [--dialect …] [--exit-code] [--out file]
 
   --format, -f  Output format (default: md)
   --out, -o     Write to a file instead of stdout
@@ -97,6 +103,8 @@ export function main(argv: string[]): number {
     process.stdout.write(USAGE);
     return cmd ? 0 : 1;
   }
+  if (cmd === 'sql') return sqlCommand(args, scanDirectory);
+  if (cmd === 'diff') return diffCommand(args, scanDirectory);
   if (cmd !== 'scan') {
     process.stderr.write(`dbnext: unknown command '${cmd}'\n\n${USAGE}`);
     return 1;

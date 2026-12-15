@@ -25,6 +25,7 @@ export interface MapHost {
   copyMermaid(entityIds?: string[]): Promise<void>;
   saveSvg(svg: string): Promise<void>;
   copyDiffMarkdown(): Promise<void>;
+  copyDiffMigration(dialect: unknown): Promise<void>;
 }
 
 export interface ShowOptions {
@@ -191,6 +192,9 @@ export class MapPanel implements vscode.Disposable {
         break;
       case 'copyDiffMarkdown':
         void this.host.copyDiffMarkdown();
+        break;
+      case 'copyDiffMigration':
+        void this.host.copyDiffMigration(m.dialect);
         break;
       case 'showLog':
         this.host.runCommand('dbnext.showLog');

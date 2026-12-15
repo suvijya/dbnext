@@ -68,6 +68,7 @@ class App {
   private readonly overlays: Overlays;
   private readonly diffView = new DiffView({
     onCopyMarkdown: () => post({ type: 'copyDiffMarkdown' }),
+    onCopyMigration: (dialect) => post({ type: 'copyDiffMigration', dialect }),
     onClose: () => this.diffView.hide(),
   });
 

@@ -5,14 +5,25 @@
 
 import type { ChangeKind, ColumnChange, EntityChange, SchemaDiff } from '../core/diff';
 import { diffSummaryText, isEmptyDiff } from '../core/diff';
+import type { SqlDialect } from '../core/logicalType';
 import { button, clear, el } from './dom';
 
 export interface DiffViewHandlers {
   onCopyMarkdown(): void;
+  /** Copies the migration SQL (old state -> new state) in this dialect; `auto` = the detected one. */
+  onCopyMigration(dialect: SqlDialect | 'auto'): void;
   onClose(): void;
 }
 
 const MARK: Record<ChangeKind, string> = { added: '+', removed: '\u2212', changed: '~' };
+
+const DIALECTS: readonly [SqlDialect | 'auto', string][] = [
+  ['auto', 'Auto'],
+  ['postgresql', 'PostgreSQL'],
+  ['mysql', 'MySQL'],
+  ['sqlite', 'SQLite'],
+  ['sqlserver', 'SQL Server'],
+];
 
 export class DiffView {
   readonly el: HTMLElement;
@@ -20,15 +31,24 @@ export class DiffView {
   private readonly summary = el('div', { class: 'diff-summary-line' });
   private readonly list = el('nav', { class: 'diff-list', attrs: { 'aria-label': 'Changes' } });
   private readonly cards = el('div', { class: 'diff-cards' });
+  private readonly dialect = el('select', { class: 'tb-select', title: 'SQL dialect of the migration', attrs: { 'aria-label': 'Migration SQL dialect' } });
 
   constructor(handlers: DiffViewHandlers) {
     const header = el('div', { class: 'diff-header' }, [
       el('div', { class: 'diff-heading' }, [this.title, this.summary]),
       button({ class: 'diff-btn', label: 'Copy as Markdown', on: { click: () => handlers.onCopyMarkdown() } }),
+      this.dialect,
+      button({
+        class: 'diff-btn',
+        label: 'Copy migration SQL',
+        title: 'Copy the SQL that turns the old schema into the new one (review it before running)',
+        on: { click: () => handlers.onCopyMigration(this.dialect.value as SqlDialect | 'auto') },
+      }),
       button({ class: 'diff-btn', label: 'Back to map', on: { click: () => handlers.onClose() } }),
     ]);
     const body = el('div', { class: 'diff-body' }, [this.list, this.cards]);
     this.el = el('section', { class: 'diff-view', attrs: { role: 'region', 'aria-label': 'Schema diff' } }, [header, body]);
+    for (const [value, label] of DIALECTS) this.dialect.appendChild(el('option', { text: label, attrs: { value } }));
     this.el.hidden = true;
     this.el.addEventListener('keydown', (e) => {
       if ((e as KeyboardEvent).key === 'Escape') handlers.onClose();
