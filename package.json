@@ -69,6 +69,127 @@
     "virtualWorkspaces": true
   },
   "contributes": {
+    "chatParticipants": [
+      {
+        "id": "dbnext.chat",
+        "name": "dbnext",
+        "fullName": "DBNext",
+        "description": "Ask about this project's database schema",
+        "isSticky": false,
+        "commands": [
+          {
+            "name": "sql",
+            "description": "Write a SQL query using only this project's real tables, columns and join keys"
+          },
+          {
+            "name": "explain",
+            "description": "Explain a table: columns, relations, where it is defined and how DBNext found it"
+          },
+          {
+            "name": "diagram",
+            "description": "Draw a Mermaid ER diagram of some tables or a topic (no AI needed)"
+          },
+          {
+            "name": "find",
+            "description": "Find tables and columns by name (no AI needed)"
+          }
+        ]
+      }
+    ],
+    "languageModelTools": [
+      {
+        "name": "dbnext_schemaOverview",
+        "displayName": "DBNext Schema Overview",
+        "toolReferenceName": "dbnextSchema",
+        "canBeReferencedInPrompt": true,
+        "icon": "$(database)",
+        "tags": ["database", "schema", "sql", "dbnext"],
+        "userDescription": "Overview of the database schema DBNext found in this workspace, or the tables relevant to a question.",
+        "modelDescription": "Returns the database schema of the user's workspace as extracted by the DBNext extension from SQL DDL, migrations and ORM models (Prisma, TypeORM, Django, Rails, JPA, EF Core and more); there is no live database connection. Without input it lists the database engines (SQL dialect), every table or collection with its column count, what it references and what references it, and the enums. With 'question' it instead returns compact DDL (columns, types, PK/FK, nullability, enum values) of the tables most relevant to the question plus the exact join conditions between them. Use it before writing SQL, migrations, ORM or data-access code, or answering questions about the project's data model, so you only use tables and columns that really exist.",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "question": {
+              "type": "string",
+              "description": "Optional. A question or topic (e.g. 'orders per customer'); when given, the result is the DDL of the most relevant tables and their join conditions instead of the full table list."
+            }
+          }
+        }
+      },
+      {
+        "name": "dbnext_describeTable",
+        "displayName": "DBNext Describe Table",
+        "toolReferenceName": "dbnextTable",
+        "canBeReferencedInPrompt": true,
+        "icon": "$(table)",
+        "tags": ["database", "schema", "sql", "dbnext"],
+        "userDescription": "Columns, keys, relations, source location and provenance of one or more tables.",
+        "modelDescription": "Describes tables of the user's database schema (as extracted by DBNext from the source code): every column with type, PK/FK/UNIQUE, NOT NULL, defaults and enum values; indexes; the relations to other tables written as join conditions; the file and line where the table is defined; and how DBNext derived it (declared in DDL, ORM model, or inferred from naming, with confidence). Accepts table names, schema-qualified names or ORM model/class names, singular or plural. Use it when you need the exact columns of specific tables, e.g. before writing a query or code that reads or writes them.",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "tables": {
+              "type": "array",
+              "items": { "type": "string" },
+              "minItems": 1,
+              "maxItems": 10,
+              "description": "Table, collection or ORM model names, e.g. [\"users\", \"OrderItem\", \"billing.invoices\"]."
+            }
+          },
+          "required": ["tables"]
+        }
+      },
+      {
+        "name": "dbnext_searchSchema",
+        "displayName": "DBNext Search Schema",
+        "toolReferenceName": "dbnextSearch",
+        "canBeReferencedInPrompt": true,
+        "icon": "$(search)",
+        "tags": ["database", "schema", "sql", "dbnext"],
+        "userDescription": "Find tables and columns by name in the database schema DBNext found.",
+        "modelDescription": "Searches the user's database schema (as extracted by DBNext) for tables, collections, ORM models and columns whose name or comment matches the query (exact, singular/plural, prefix or substring). Returns 'table' or 'table.column' with type, keys and the defining file. Use it to find where a concept is stored (e.g. 'email', 'invoice', 'status') when you do not know the table name.",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "query": {
+              "type": "string",
+              "description": "Name or part of a name to search for, e.g. 'email' or 'order'."
+            },
+            "limit": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 100,
+              "description": "Maximum number of matches (default 25)."
+            }
+          },
+          "required": ["query"]
+        }
+      },
+      {
+        "name": "dbnext_findRelations",
+        "displayName": "DBNext Find Relations",
+        "toolReferenceName": "dbnextRelations",
+        "canBeReferencedInPrompt": true,
+        "icon": "$(type-hierarchy)",
+        "tags": ["database", "schema", "sql", "dbnext"],
+        "userDescription": "Relations of a table, or how to join two tables, in the database schema DBNext found.",
+        "modelDescription": "Returns the relations of a table in the user's database schema (as extracted by DBNext) as exact join conditions (foreign key column = referenced column), with cardinality and whether each relation is declared or only inferred from naming. When 'to' is given, returns the shortest chain of joins (up to 6) between the two tables as a SQL FROM/JOIN clause. Use it to get correct join columns before writing a query that combines tables; never guess join columns.",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "table": {
+              "type": "string",
+              "description": "Table, collection or ORM model name."
+            },
+            "to": {
+              "type": "string",
+              "description": "Optional second table: when given, the result is the join path from 'table' to it."
+            }
+          },
+          "required": ["table"]
+        }
+      }
+    ],
     "walkthroughs": [
       {
         "id": "dbnext.gettingStarted",
