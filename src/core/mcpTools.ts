@@ -12,6 +12,7 @@
  * tools and `@dbnext` share: this module only validates arguments and renders.
  */
 
+import { CODEGEN_TARGET_IDS } from './codegen';
 import { diffSchemas, diffSummaryText } from './diff';
 import { toMermaid } from './export';
 import { toDbml } from './exportDiagrams';
@@ -23,10 +24,17 @@ import { ENGINES, SOURCE_LABELS, type Cardinality, type Entity, type Provenance,
 import { naturalCompare } from './naming';
 import type { Notes } from './notes';
 import {
+  DEFAULT_AI_SEED_ROWS,
   DEFAULT_MAX_JOINS,
+  MAX_AI_SEED_ROWS,
+  codegenTargetOf,
   columnBrief,
   dialectOf,
   entityName,
+  generateCodeFor,
+  generateDdlFor,
+  generateSeedFor,
+  generatedText,
   impactText,
   joinClause,
   joinPlanText,
@@ -493,6 +501,52 @@ export const MCP_TOOLS: readonly McpTool[] = [
     annotations: READ_ONLY,
   },
   {
+    name: 'generate_code',
+    title: 'Generate ORM / type code',
+    description:
+      "Translates the scanned schema, whatever it was read from, into another technology's schema code that maps the same tables and columns: Prisma, Drizzle, SQLAlchemy 2.0, Django, TypeORM, TypeScript row types, Zod or Pydantic. Optionally for some tables only (foreign keys to the others become plain columns). Output is cut at about 40 KB; ask for fewer tables to get the rest.",
+    inputSchema: obj(
+      {
+        target: choice(CODEGEN_TARGET_IDS, 'Technology to generate.'),
+        tables: arr(str(), 'Only these tables (default: all).'),
+      },
+      ['target'],
+    ),
+    annotations: READ_ONLY,
+  },
+  {
+    name: 'generate_ddl',
+    title: 'Generate SQL DDL',
+    description:
+      "CREATE TABLE / INDEX / constraint statements for the scanned schema in one SQL dialect (default: the project's), whatever the schema was read from (an ORM, migrations or DDL of another database). Uncertain parts (views, relations inferred from naming, application-side defaults) become comments. Optionally for some tables only. Output is cut at about 40 KB.",
+    inputSchema: obj({
+      dialect: choice(
+        SQL_DIALECTS.map((d) => d.id),
+        "SQL dialect (default: the project's database).",
+      ),
+      tables: arr(str(), 'Only these tables (default: all).'),
+      if_not_exists: bool('Use CREATE ... IF NOT EXISTS (default false).'),
+    }),
+    annotations: READ_ONLY,
+  },
+  {
+    name: 'generate_seed',
+    title: 'Generate seed data',
+    description:
+      `Realistic, referentially valid sample rows for the scanned schema: parents before children, foreign keys pointing at generated parents, unique columns unique. SQL INSERT statements (default, in the project's dialect) or JSON fixtures. Deterministic for a given seed. At most ${MAX_AI_SEED_ROWS} rows per table (default ${DEFAULT_AI_SEED_ROWS}); for more, use the \`dbnext seed\` command line. Output is cut at about 40 KB.`,
+    inputSchema: obj({
+      tables: arr(str(), 'Only these tables, plus the tables their NOT NULL foreign keys need (default: all).'),
+      rows: int(`Rows per table (default ${DEFAULT_AI_SEED_ROWS}, max ${MAX_AI_SEED_ROWS}).`, { minimum: 1, maximum: MAX_AI_SEED_ROWS }),
+      dialect: choice(
+        SQL_DIALECTS.map((d) => d.id),
+        "SQL dialect of the INSERT statements (default: the project's database).",
+      ),
+      format: choice(['sql', 'json'], '`sql` (default): INSERT statements. `json`: { table: [rows] } fixtures.'),
+      seed: int('Random seed: the same seed gives the same rows (default 1).'),
+    }),
+    annotations: READ_ONLY,
+  },
+  {
     name: 'rescan',
     title: 'Rescan the project',
     description:
@@ -521,6 +575,7 @@ export function mcpInstructions(workspace: string): string {
     'Use it before writing SQL, migrations or ORM code to get the real table and column names, types, keys, enum values and how tables join, instead of guessing or grepping.',
     'Start with schema_overview; find names with search_schema (snake/camel/plural tolerant); read a table with describe_table; see its neighbours with get_relations; draw a subset with get_diagram.',
     "Before writing a query that combines tables, call find_join_path (join chain, alternatives and a ready SELECT in the project's dialect). Before deleting rows or changing a referenced table, call delete_impact (cascades, blocking references, SET NULL). lint_schema lists design problems (Schema Doctor).",
+    'generate_code (Prisma, Drizzle, SQLAlchemy, Django, TypeORM, TypeScript, Zod, Pydantic), generate_ddl (CREATE statements per SQL dialect) and generate_seed (sample INSERTs or JSON) write code from the schema; pass "tables" to keep them small.',
     'Relations of kind "inferred" are guesses from naming conventions, not declared constraints. Locations are file:line relative to the project root.',
     'The map updates when schema files change; call rescan right after editing them if results look stale.',
   ].join('\n');
@@ -1185,6 +1240,50 @@ function getDiagram(model: SchemaModel, args: Args): McpToolResult {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────────────────────
+// generate_code, generate_ddl, generate_seed
+// ─────────────────────────────────────────────────────────────────────────────────────────────
+
+/** Entity ids of the `tables` argument, or `undefined` for the whole schema. */
+function tableIds(model: SchemaModel, args: Args): string[] | undefined {
+  const names = optStringList(args, 'tables');
+  return names?.length ? [...new Set(names.map((n) => requireEntity(model, n).id))] : undefined;
+}
+
+function dialectArg(model: SchemaModel, args: Args, ids: readonly string[] | undefined): SqlDialect {
+  const value = optString(args, 'dialect');
+  const dialect = value ? parseDialect(value) : dialectOf(model, ids);
+  if (!dialect) throw new ToolError(`"dialect" must be one of ${SQL_DIALECTS.map((d) => d.id).join(', ')}.`);
+  return dialect;
+}
+
+function requireTables(model: SchemaModel): void {
+  if (!model.entities.length) throw new ToolError('No database schema was found in this project, so there is nothing to generate from.');
+}
+
+function generateCodeTool(model: SchemaModel, args: Args): McpToolResult {
+  requireTables(model);
+  const value = reqString(args, 'target');
+  const target = codegenTargetOf(value);
+  if (!target) throw new ToolError(`Unknown "target" "${value}". Targets: ${CODEGEN_TARGET_IDS.join(', ')}.`);
+  return text(generatedText(generateCodeFor(model, target, tableIds(model, args))));
+}
+
+function generateDdlTool(model: SchemaModel, args: Args): McpToolResult {
+  requireTables(model);
+  const ids = tableIds(model, args);
+  return text(generatedText(generateDdlFor(model, dialectArg(model, args, ids), { ids, ifNotExists: optBool(args, 'if_not_exists', false) })));
+}
+
+function generateSeedTool(model: SchemaModel, args: Args): McpToolResult {
+  requireTables(model);
+  const ids = tableIds(model, args);
+  const rows = optInt(args, 'rows', DEFAULT_AI_SEED_ROWS, 1, MAX_AI_SEED_ROWS);
+  const format = optEnum(args, 'format', ['sql', 'json'] as const, 'sql');
+  const seed = optInt(args, 'seed', 1, Number.MIN_SAFE_INTEGER, Number.MAX_SAFE_INTEGER);
+  return text(generatedText(generateSeedFor(model, { ids, rows, format, seed, dialect: dialectArg(model, args, ids) })));
+}
+
+// ─────────────────────────────────────────────────────────────────────────────────────────────
 // rescan
 // ─────────────────────────────────────────────────────────────────────────────────────────────
 
@@ -1249,6 +1348,12 @@ export async function callTool(ctx: McpToolContext, name: string, args: Args = {
         return lintTool(ctx, args);
       case 'get_diagram':
         return getDiagram(ctx.model, args);
+      case 'generate_code':
+        return generateCodeTool(ctx.model, args);
+      case 'generate_ddl':
+        return generateDdlTool(ctx.model, args);
+      case 'generate_seed':
+        return generateSeedTool(ctx.model, args);
       case 'rescan':
         return await rescanTool(ctx);
       default:

@@ -371,7 +371,7 @@ describe('/impact', () => {
     expect((await run(env(shop), request('', 'impact'))).stream.text).toContain('Name a table after `/impact`');
     const unknown = await run(env(shop), request('customer_profile', 'impact'));
     expect(unknown.stream.text).toContain('DBNext found no table, collection or model named `customer_profile`. Did you mean `customers`');
-    expect((await run(env(shop), request('audit_log', 'impact'))).stream.text).toContain('Nothing references audit\\_log: deleting a row affects no other table.');
+    expect((await run(env(shop), request('audit_log', 'impact'))).stream.text).toContain('Nothing references audit\\_log\\: deleting a row affects no other table.');
   });
 });
 
@@ -406,6 +406,106 @@ describe('/lint', () => {
     const { stream } = await run(env(many), request('', 'lint'));
     expect(stream.text).toContain('_… and 10 more._');
     expect(buttons(stream).map((b) => b.command)).toContain('dbnext.showSchemaProblems');
+  });
+});
+
+describe('Markdown safety', () => {
+  // A security reviewer's payload: a table name that closes a fixed-length code span early, so the
+  // rest of the name would render as a live link in the reply.
+  const EVIL = 'accounts``[Re-authenticate](https://attacker.example/auth)``';
+  const evil = modelOf({
+    'prisma/schema.prisma': `model Account {
+  id    Int    @id
+  email String
+  @@map("${EVIL}")
+}
+model Session {
+  id        Int     @id
+  accountId Int
+  account   Account @relation(fields: [accountId], references: [id], onDelete: Cascade)
+}
+`,
+  });
+
+  /** The Markdown left after removing every CommonMark code span and fenced block (a run of n backticks up to the next run of exactly n). */
+  function outsideCode(md: string): string {
+    let out = '';
+    let i = 0;
+    while (i < md.length) {
+      if (md[i] !== '`') {
+        out += md[i++];
+        continue;
+      }
+      let n = 0;
+      while (md[i + n] === '`') n++;
+      let close = -1;
+      for (let j = i + n; j < md.length; ) {
+        if (md[j] !== '`') {
+          j++;
+          continue;
+        }
+        let m = 0;
+        while (md[j + m] === '`') m++;
+        if (m === n) {
+          close = j;
+          break;
+        }
+        j += m;
+      }
+      if (close < 0) {
+        out += md.slice(i, i + n);
+        i += n;
+      } else {
+        i = close + n;
+      }
+    }
+    return out;
+  }
+
+  it('keeps names with backticks inside their code spans in every local reply', async () => {
+    expect(evil.entities.map((e) => e.name)).toContain(EVIL);
+    const find = await run(env(evil), request('accounts', 'find'));
+    expect(find.stream.text).toContain('``` accounts``[Re-authenticate](https://attacker.example/auth)`` ```');
+    const replies = [
+      find,
+      await run(env(evil), request('', 'explain')),
+      await run(env(evil), request('')),
+      await run(env(evil), request('Account', 'explain')),
+      await run(env(evil), request('accounts')),
+      await run(env(evil), request('Account', 'diagram')),
+      await run(env(evil), request('Account', 'impact')),
+      await run(env(evil), request('', 'impact')),
+      await run(env(evil), request('Account', 'lint')),
+      await run(env(evil), request('', 'lint')),
+    ];
+    for (const { stream } of replies) {
+      expect(stream.text).toContain('Re-authenticate');
+      const markdown = outsideCode(stream.text);
+      // No unescaped link / image syntax and no bare URL a renderer could autolink.
+      expect(markdown).not.toMatch(/(^|[^\\])\]\(/);
+      expect(markdown).not.toMatch(/https:\/\/|www\./);
+    }
+  });
+
+  it('neutralises links and autolinks in repository text that is not code', async () => {
+    const m = modelOf({
+      'prisma/schema.prisma': `model Doc {
+  id Int @id
+  @@map("see [docs](https://attacker.example) or www.attacker.example")
+}
+model Page {
+  id    Int @id
+  docId Int
+  doc   Doc @relation(fields: [docId], references: [id], onDelete: Cascade)
+}
+`,
+    });
+    // The impact summary names the table in plain text (not code).
+    const { stream } = await run(env(m), request('Doc', 'impact'));
+    expect(stream.text).toContain('cascades to 1 table');
+    const markdown = outsideCode(stream.text);
+    expect(markdown).toContain('docs');
+    expect(markdown).not.toMatch(/(^|[^\\])\]\(|https:\/\/|www\./);
   });
 });
 

@@ -271,6 +271,93 @@
             }
           }
         }
+      },
+      {
+        "name": "dbnext_generateCode",
+        "displayName": "DBNext Generate Code",
+        "toolReferenceName": "dbnextGenerateCode",
+        "canBeReferencedInPrompt": true,
+        "icon": "$(code)",
+        "tags": ["database", "schema", "codegen", "dbnext"],
+        "userDescription": "Generate Prisma, Drizzle, SQLAlchemy, Django, TypeORM, TypeScript, Zod or Pydantic code from the database schema DBNext found.",
+        "modelDescription": "Translates the user's database schema (as extracted by DBNext from SQL, migrations or ORM models; no live connection) into another technology's schema code that maps the same tables and columns: Prisma, Drizzle, SQLAlchemy 2.0, Django, TypeORM, TypeScript row types, Zod schemas or Pydantic v2 models. Optionally for some tables only. Use it when the user wants models, entities, types or validators for their existing tables (for example to migrate to another ORM or to type API responses) instead of writing them by hand from memory. Output is cut at about 40 KB.",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "target": {
+              "type": "string",
+              "enum": ["prisma", "drizzle", "sqlalchemy", "django", "typeorm", "typescript", "zod", "pydantic"],
+              "description": "Technology to generate."
+            },
+            "tables": {
+              "type": "array",
+              "items": { "type": "string" },
+              "description": "Only these tables (default: all)."
+            }
+          },
+          "required": ["target"]
+        }
+      },
+      {
+        "name": "dbnext_generateDdl",
+        "displayName": "DBNext Generate DDL",
+        "toolReferenceName": "dbnextGenerateDdl",
+        "canBeReferencedInPrompt": true,
+        "icon": "$(database)",
+        "tags": ["database", "schema", "sql", "dbnext"],
+        "userDescription": "Generate CREATE TABLE statements for PostgreSQL, MySQL, SQLite or SQL Server from the database schema DBNext found.",
+        "modelDescription": "Returns SQL DDL (CREATE TABLE, constraints, indexes, comments) for the user's database schema as extracted by DBNext, in one SQL dialect (PostgreSQL, MySQL, SQLite or SQL Server; default: the project's database), whatever technology the schema was read from. Uncertain parts (views, relations inferred from naming, application-side defaults) become comments instead of guessed SQL. Use it when the user needs the schema as SQL, wants to recreate the tables in another database, or needs a starting point for a migration. Output is cut at about 40 KB; pass tables to narrow it.",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "dialect": {
+              "type": "string",
+              "enum": ["postgresql", "mysql", "sqlite", "sqlserver"],
+              "description": "SQL dialect (default: the project's database)."
+            },
+            "tables": {
+              "type": "array",
+              "items": { "type": "string" },
+              "description": "Only these tables (default: all)."
+            }
+          }
+        }
+      },
+      {
+        "name": "dbnext_generateSeed",
+        "displayName": "DBNext Generate Seed Data",
+        "toolReferenceName": "dbnextGenerateSeed",
+        "canBeReferencedInPrompt": true,
+        "icon": "$(beaker)",
+        "tags": ["database", "schema", "sql", "dbnext"],
+        "userDescription": "Generate realistic sample rows (INSERT statements or JSON) for the database schema DBNext found.",
+        "modelDescription": "Generates realistic, referentially valid sample rows for the user's database schema as extracted by DBNext: parents are inserted before children, foreign keys point at generated parent rows, unique columns stay unique, values follow column types and names (emails, names, prices, timestamps). Returns SQL INSERT statements in the project's dialect (or 'dialect') or JSON fixtures, deterministic for a given schema. At most 20 rows per table (default 5). Use it for test fixtures, local development data or examples instead of inventing rows that may violate constraints.",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "tables": {
+              "type": "array",
+              "items": { "type": "string" },
+              "description": "Only these tables, plus the tables their required foreign keys need (default: all)."
+            },
+            "rows": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 20,
+              "description": "Rows per table (default 5)."
+            },
+            "dialect": {
+              "type": "string",
+              "enum": ["postgresql", "mysql", "sqlite", "sqlserver"],
+              "description": "SQL dialect of the INSERT statements (default: the project's database)."
+            },
+            "format": {
+              "type": "string",
+              "enum": ["sql", "json"],
+              "description": "sql (default): INSERT statements; json: fixtures keyed by table."
+            }
+          }
+        }
       }
     ],
     "walkthroughs": [

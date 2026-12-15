@@ -101,6 +101,9 @@ describe('dbnext mcp (stdio server)', () => {
         'delete_impact',
         'lint_schema',
         'get_diagram',
+        'generate_code',
+        'generate_ddl',
+        'generate_seed',
         'rescan',
       ]);
       expect(initialized.result?.instructions).toContain('find_join_path');
@@ -122,6 +125,11 @@ describe('dbnext mcp (stdio server)', () => {
       const lint = await client.request('tools/call', { name: 'lint_schema', arguments: {} });
       expect(lint.result?.content?.[0].text).toContain('no-primary-key: Table logs has no primary key. · db/extra.sql:1');
       expect(lint.result?.content?.[0].text).not.toContain('money-float');
+
+      const ddl = await client.request('tools/call', { name: 'generate_ddl', arguments: { dialect: 'sqlite', tables: ['users'] } });
+      expect(ddl.result?.content?.[0].text).toContain('CREATE TABLE users (');
+      const seed = await client.request('tools/call', { name: 'generate_seed', arguments: { tables: ['users'], rows: 3, format: 'json' } });
+      expect(seed.result?.content?.[0].text).toContain('Seed data for 1 table, 3 rows (JSON fixtures):');
 
       const resource = await client.request('resources/read', { uri: 'dbnext://tables/users' });
       expect(resource.result?.contents?.[0].text).toContain('email varchar(255) NOT NULL UNIQUE');

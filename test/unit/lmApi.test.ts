@@ -3,6 +3,7 @@ import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import type * as vscode from 'vscode';
 import { SCHEMA_TOOL_NAMES, runSchemaTool } from '../../src/core/aiTools';
+import { CODEGEN_TARGET_IDS } from '../../src/core/codegen';
 import type { RuleId, RuleLevel } from '../../src/core/lint';
 import { PARTICIPANT_ID } from '../../src/extension/chatParticipant';
 import { chatApi, languageModelErrorCode, toolApi, type ChatRequestHandlerLike, type LanguageModelToolLike } from '../../src/extension/lmApi';
@@ -118,9 +119,10 @@ describe('language model tools', () => {
       env,
       (name) => errors.push(name),
     );
-    expect(names).toEqual(['dbnext_schemaOverview', 'dbnext_describeTable', 'dbnext_findRelations', 'dbnext_findJoinPath', 'dbnext_deleteImpact', 'dbnext_lintSchema']);
+    expect(names).toEqual(SCHEMA_TOOL_NAMES.filter((n) => n !== 'dbnext_searchSchema'));
+    expect(names).toHaveLength(9);
     expect(errors).toEqual(['dbnext_searchSchema']);
-    expect(disposables).toHaveLength(6);
+    expect(disposables).toHaveLength(9);
   });
 });
 
@@ -151,6 +153,8 @@ describe('package.json contributions', () => {
       inputSchema: { type: string; properties: Record<string, unknown>; required?: string[] };
     }[];
     expect(tools.map((t) => t.name)).toEqual([...SCHEMA_TOOL_NAMES]);
+    const target = tools.find((t) => t.name === 'dbnext_generateCode')!.inputSchema.properties.target as { enum: string[] };
+    expect(target.enum).toEqual([...CODEGEN_TARGET_IDS]);
     expect(new Set(tools.map((t) => t.toolReferenceName)).size).toBe(tools.length);
     for (const t of tools) {
       expect(t.name).toMatch(/^[\w-]+$/);

@@ -4,9 +4,14 @@ import type { Entity } from '../../src/core/model';
 import {
   DEFAULT_MAX_JOINS,
   cleanTableName,
+  codegenTargetOf,
   columnBrief,
   dialectOf,
   findEntity,
+  generateCodeFor,
+  generateDdlFor,
+  generateSeedFor,
+  generatedText,
   impactText,
   joinClause,
   joinPlanText,
@@ -254,6 +259,44 @@ describe('join plans', () => {
     expect(['pg', 'Postgres', 'MariaDB', 'mssql', 'SQL Server', 'sqlite3', 'oracle'].map(parseDialect)).toEqual(['postgresql', 'postgresql', 'mysql', 'sqlserver', 'sqlserver', 'sqlite', undefined]);
     expect(dialectOf(shop, ['customers'])).toBe('postgresql');
     expect(dialectOf(modelOf({ 'schema.sql': 'CREATE TABLE t (id int);' }))).toBe('postgresql');
+  });
+});
+
+describe('generated code, DDL and seed data', () => {
+  it('finds code generation targets by id or label', () => {
+    expect(['prisma', 'Drizzle ORM', 'sqlalchemy', 'SQLAlchemy 2.0', 'TypeScript', 'zod', 'Pydantic v2', 'type'].map((v) => codegenTargetOf(v)?.id)).toEqual([
+      'prisma',
+      'drizzle',
+      'sqlalchemy',
+      'sqlalchemy',
+      'typescript',
+      'zod',
+      'pydantic',
+      'typeorm',
+    ]);
+    expect(codegenTargetOf('cobol')).toBeUndefined();
+    expect(codegenTargetOf(42)).toBeUndefined();
+  });
+
+  it('bounds the output at a line end and reports what was cut', () => {
+    const full = generateDdlFor(shop, 'postgresql');
+    expect(full.omitted).toBe(0);
+    const cut = generateDdlFor(shop, 'postgresql', {}, 400);
+    expect(cut.text.length).toBeLessThanOrEqual(400);
+    expect(full.text.startsWith(cut.text)).toBe(true);
+    expect(full.text[cut.text.length]).toBe('\n');
+    expect(cut.omitted).toBe(full.text.length - cut.text.length);
+    const text = generatedText(cut);
+    expect(text).toMatch(/^PostgreSQL DDL for 7 tables \(generated from the scanned schema: review before running\):\n```sql\n/);
+    expect(text).toMatch(/\n```\nTruncated: \d+ more characters not shown/);
+  });
+
+  it('caps seed rows for the AI surfaces and keeps code fences intact', () => {
+    expect(generateSeedFor(shop, { ids: ['tags'], rows: 500 }).title).toBe('Seed data for 1 table, 20 rows (PostgreSQL INSERT statements)');
+    expect(generateSeedFor(shop, { ids: ['tags'] }).title).toBe('Seed data for 1 table, 5 rows (PostgreSQL INSERT statements)');
+    expect(generateCodeFor(shop, codegenTargetOf('zod')!, ['tags']).title).toBe('Zod schemas (db-schemas.ts) for 1 table');
+    const text = generatedText({ title: 'X', language: 'md', text: 'a ``` b', omitted: 0, warnings: ['w'] });
+    expect(text).toBe('X:\nNote: w\n````md\na ``` b\n````');
   });
 });
 

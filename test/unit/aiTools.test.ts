@@ -150,6 +150,31 @@ describe('runSchemaTool', () => {
     expect(runSchemaTool('dbnext_lintSchema', m, { minSeverity: 'fatal' })).toMatch(/must be error, warning or info/);
   });
 
+  it('generates code, DDL and seed data from the schema', () => {
+    const code = runSchemaTool('dbnext_generateCode', shop, { target: 'SQLAlchemy', tables: ['customers', 'orders'] });
+    expect(code.split('\n')[0]).toBe('SQLAlchemy 2.0 (models.py) for 2 tables:');
+    expect(code).toContain('```python\n');
+    expect(code).toContain('__tablename__ = "orders"');
+    expect(runSchemaTool('dbnext_generateCode', shop, {})).toMatch(/^Pass the technology in "target": one of prisma, drizzle/);
+    expect(runSchemaTool('dbnext_generateCode', shop, { target: 'zod', tables: ['nope'] })).toMatch(/No table, collection or model named "nope"/);
+
+    const ddl = runSchemaTool('dbnext_generateDdl', shop, { dialect: 'sqlite', table: 'tags' });
+    expect(ddl.split('\n')[0]).toBe('SQLite DDL for 1 table (generated from the scanned schema: review before running):');
+    expect(ddl).toContain('CREATE TABLE tags (');
+    expect(runSchemaTool('dbnext_generateDdl', shop, { dialect: 'db2' })).toMatch(/^Unknown SQL dialect "db2"/);
+
+    const seed = runSchemaTool('dbnext_generateSeed', shop, { tables: ['orders'], rows: 50 });
+    expect(seed.split('\n')[0]).toBe('Seed data for 2 tables, 40 rows (PostgreSQL INSERT statements):');
+    expect(runSchemaTool('dbnext_generateSeed', shop, { tables: ['tags'], format: 'json' })).toContain('Seed data for 1 table, 5 rows (JSON fixtures):');
+
+    // The generation tools get the 40 KB limit, not the 16 000 character context budget.
+    const many = modelOf({ 'big.sql': Array.from({ length: 60 }, (_, i) => `CREATE TABLE t${i} (id int PRIMARY KEY, ${Array.from({ length: 20 }, (_, c) => `c${c} text`).join(', ')});`).join('\n') });
+    const all = runSchemaTool('dbnext_generateDdl', many, {});
+    expect(all.length).toBeGreaterThan(16_000);
+    expect(all.length).toBeLessThanOrEqual(41_000);
+    expect(runSchemaTool('dbnext_generateDdl', many, {}, { budget: 2_000 })).toMatch(/Truncated: \d+ more characters/);
+  });
+
   it('flags inferred relations in join paths', () => {
     const m = modelOf({ 'schema.sql': 'CREATE TABLE users (id int PRIMARY KEY);\nCREATE TABLE posts (id int PRIMARY KEY, user_id int);' });
     expect(runSchemaTool('dbnext_findRelations', m, { table: 'posts', to: 'users' })).toContain('inferred from column naming, not declared: verify them');
@@ -169,5 +194,6 @@ describe('runSchemaTool', () => {
     expect(toolInvocationMessage('dbnext_findJoinPath', { tables: ['a', 'b'] })).toBe('Finding how to join a, b');
     expect(toolInvocationMessage('dbnext_deleteImpact', { table: 'a' })).toBe('Checking what deleting a row of a affects');
     expect(toolInvocationMessage('dbnext_lintSchema', {})).toBe('Checking the schema for design problems');
+    expect(toolInvocationMessage('dbnext_generateCode', { target: 'prisma' })).toBe('Generating Prisma from the database schema');
   });
 });

@@ -51,7 +51,7 @@ describe('McpServer lifecycle', () => {
       serverInfo: { name: 'dbnext', version: '9.9.9' },
     });
     expect(r.result?.instructions).toContain('describe_table');
-    for (const tool of ['find_join_path', 'delete_impact', 'lint_schema']) expect(r.result?.instructions).toContain(tool);
+    for (const tool of ['find_join_path', 'delete_impact', 'lint_schema', 'generate_code', 'generate_ddl', 'generate_seed']) expect(r.result?.instructions).toContain(tool);
     expect(server.initialized).toBe(false);
     expect(await feed({ jsonrpc: '2.0', method: 'notifications/initialized' })).toEqual([]);
     expect(server.initialized).toBe(true);

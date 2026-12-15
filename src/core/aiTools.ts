@@ -1,8 +1,8 @@
 /**
  * Schema lookups for AI chat: the logic behind the language model tools (`dbnext_schemaOverview`,
  * `dbnext_describeTable`, `dbnext_searchSchema`, `dbnext_findRelations`, `dbnext_findJoinPath`,
- * `dbnext_deleteImpact`, `dbnext_lintSchema`) and the local `/explain` lookup of the `@dbnext`
- * chat participant.
+ * `dbnext_deleteImpact`, `dbnext_lintSchema`, `dbnext_generateCode`, `dbnext_generateDdl`,
+ * `dbnext_generateSeed`) and the local `/explain` lookup of the `@dbnext` chat participant.
  *
  * The data comes from the schema query layer (schemaQuery.ts), shared with the MCP server; this
  * module renders it as compact plain text meant for a language model: real names exactly as
@@ -11,17 +11,26 @@
  */
 
 import { buildSchemaContext, relationLine, renderEntity, sqlDialect, type RenderOptions } from './aiContext';
+import { CODEGEN_TARGETS } from './codegen';
 import { entityKindLabel, provenanceTextLines, qualifiedName, summaryText } from './format';
-import { SQL_DIALECTS, impactOf } from './joinPath';
+import { SQL_DIALECTS, impactOf, type SqlDialect } from './joinPath';
 import type { LintSeverity, RuleId, RuleLevel } from './lint';
 import { ENGINES, SOURCE_LABELS, type Entity, type SchemaModel } from './model';
 import type { Notes } from './notes';
 import type { MapStatus } from './protocol';
 import {
+  DEFAULT_AI_SEED_ROWS,
   DEFAULT_MAX_JOINS,
+  MAX_AI_SEED_ROWS,
+  MAX_GENERATED_CHARS,
+  codegenTargetOf,
   columnBrief,
   dialectOf,
   entityRelations,
+  generateCodeFor,
+  generateDdlFor,
+  generateSeedFor,
+  generatedText,
   impactText,
   joinPlanText,
   lintFindings,
@@ -138,13 +147,16 @@ export const SCHEMA_TOOL_NAMES = [
   'dbnext_findJoinPath',
   'dbnext_deleteImpact',
   'dbnext_lintSchema',
+  'dbnext_generateCode',
+  'dbnext_generateDdl',
+  'dbnext_generateSeed',
 ] as const;
 export type SchemaToolName = (typeof SCHEMA_TOOL_NAMES)[number];
 
 export interface ToolContext {
   notes?: Notes;
   status?: MapStatus;
-  /** Maximum result length in characters. Default 16 000. */
+  /** Maximum result length in characters. Default 16 000; 40 000 for the generation tools (their code is the answer). */
   budget?: number;
   /** Schema Doctor rule levels from the `dbnext.lint.rules` setting. */
   lintRules?: Partial<Record<RuleId, RuleLevel>>;
@@ -226,6 +238,26 @@ function matchLine(model: SchemaModel, m: SchemaMatch): string {
 
 const SEVERITIES: readonly LintSeverity[] = ['error', 'warning', 'info'];
 
+/** Entity ids of the optional `tables` input (`undefined`: the whole schema), or the "not found" text. */
+function subset(model: SchemaModel, input: Record<string, unknown>): string[] | undefined | string {
+  const names = tableNames(input);
+  if (!names.length) return undefined;
+  const ids: string[] = [];
+  for (const n of names) {
+    const found = resolve(model, n);
+    if (typeof found === 'string') return found;
+    for (const e of found) if (!ids.includes(e.id)) ids.push(e.id);
+  }
+  return ids;
+}
+
+/** The requested dialect, the tables' one when none was asked for, or an explanation. */
+function dialectInput(model: SchemaModel, input: Record<string, unknown>, ids?: readonly string[]): { dialect: SqlDialect } | { error: string } {
+  const requested = str(input.dialect, 40);
+  const dialect = requested ? parseDialect(requested) : dialectOf(model, ids);
+  return dialect ? { dialect } : { error: `Unknown SQL dialect "${requested}". Use one of: ${SQL_DIALECTS.map((d) => d.id).join(', ')}.` };
+}
+
 /** One-line message shown while a tool runs (`prepareInvocation`). */
 export function toolInvocationMessage(name: SchemaToolName, input: unknown): string {
   const i = record(input);
@@ -253,6 +285,12 @@ export function toolInvocationMessage(name: SchemaToolName, input: unknown): str
       const table = str(i.table, 80);
       return table ? `Checking ${table} for schema design problems` : 'Checking the schema for design problems';
     }
+    case 'dbnext_generateCode':
+      return `Generating ${codegenTargetOf(i.target)?.label ?? 'code'} from the database schema`;
+    case 'dbnext_generateDdl':
+      return 'Generating SQL DDL from the database schema';
+    case 'dbnext_generateSeed':
+      return 'Generating seed data for the database schema';
   }
 }
 
@@ -325,12 +363,11 @@ export function runSchemaTool(name: SchemaToolName, model: SchemaModel | undefin
         if (!ids.includes(e.id)) ids.push(e.id);
       }
       if (ids.length < 2) return `${names.join(' and ')} are the same table: pass two or more different tables.`;
-      const requested = str(i.dialect, 40);
-      const dialect = requested ? parseDialect(requested) : dialectOf(model, ids);
-      if (!dialect) return `Unknown SQL dialect "${requested}". Use one of: ${SQL_DIALECTS.map((d) => d.id).join(', ')}.`;
+      const d = dialectInput(model, i, ids);
+      if ('error' in d) return d.error;
       const inferred = i.includeInferred !== false;
       const plan = planJoins(model, ids, { inferred });
-      return clip(joinPlanText(model, plan, { dialect, select: true, noInferred: !inferred }), budget);
+      return clip(joinPlanText(model, plan, { dialect: d.dialect, select: true, noInferred: !inferred }), budget);
     }
     case 'dbnext_deleteImpact': {
       const tableName = tableNames(i)[0];
@@ -348,6 +385,29 @@ export function runSchemaTool(name: SchemaToolName, model: SchemaModel | undefin
       if (min && !minSeverity) return `"minSeverity" must be error, warning or info.`;
       const findings = lintFindings(model, { entityId: e?.id, minSeverity, rules: context.lintRules });
       return clip(lintText(findings, { limit: MAX_FINDINGS, scope: e && qualifiedName(e) }), budget);
+    }
+    case 'dbnext_generateCode': {
+      const target = codegenTargetOf(i.target);
+      if (!target) return `Pass the technology in "target": one of ${CODEGEN_TARGETS.map((t) => t.id).join(', ')}.`;
+      const ids = subset(model, i);
+      if (typeof ids === 'string') return ids;
+      return generatedText(generateCodeFor(model, target, ids, context.budget ?? MAX_GENERATED_CHARS));
+    }
+    case 'dbnext_generateDdl': {
+      const ids = subset(model, i);
+      if (typeof ids === 'string') return ids;
+      const d = dialectInput(model, i, ids);
+      if ('error' in d) return d.error;
+      return generatedText(generateDdlFor(model, d.dialect, { ids }, context.budget ?? MAX_GENERATED_CHARS));
+    }
+    case 'dbnext_generateSeed': {
+      const ids = subset(model, i);
+      if (typeof ids === 'string') return ids;
+      const d = dialectInput(model, i, ids);
+      if ('error' in d) return d.error;
+      const rows = typeof i.rows === 'number' && Number.isFinite(i.rows) ? Math.min(MAX_AI_SEED_ROWS, Math.max(1, Math.floor(i.rows))) : DEFAULT_AI_SEED_ROWS;
+      const format = str(i.format, 10)?.toLowerCase() === 'json' ? 'json' : 'sql';
+      return generatedText(generateSeedFor(model, { ids, rows, format, dialect: d.dialect }, context.budget ?? MAX_GENERATED_CHARS));
     }
   }
 }

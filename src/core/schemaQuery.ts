@@ -9,11 +9,14 @@
  *    "did you mean" suggestions and one fuzzy search over tables, columns, enums and comments;
  *  - table lists, the overview, one table's details and the relations around it;
  *  - join plans and delete impact (joinPath.ts) and Schema Doctor findings (lint.ts), with the
- *    plain-text renderings MCP and the language model tools share, so both say the same thing.
+ *    plain-text renderings MCP and the language model tools share, so both say the same thing;
+ *  - generated code, DDL and seed data (codegen/, sqlgen.ts, seed.ts), bounded in size.
  *
  * Pure TypeScript: no Node / VS Code / DOM APIs. Results are deterministic.
  */
 
+import { fenceFor } from './aiPrompts';
+import { CODEGEN_TARGETS, generateCode, type CodegenTarget } from './codegen';
 import { qualifiedName, relationsByEntity, columnType, type EntityRelations } from './format';
 import {
   DELETE_ACTION_LABELS,
@@ -41,6 +44,8 @@ import { SOURCE_KINDS, SOURCE_LABELS, type Column, type Entity, type EnumDef, ty
 import { matchScore, nameKeyOf, type NameKeyCache } from './nameMatch';
 import { naturalCompare, shortName } from './naming';
 import { columnNote, tableNote, type Notes } from './notes';
+import { generateSeed } from './seed';
+import { toDdl } from './sqlgen';
 
 export { matchScore, nameKey } from './nameMatch';
 
@@ -772,5 +777,90 @@ export function lintText(findings: readonly LintFinding[], options: { limit?: nu
     if (f.hint) lines.push(`  Fix: ${f.hint}`);
   }
   if (findings.length > limit) lines.push(`… ${findings.length - limit} more not listed (raise the minimum severity or ask about one table).`);
+  return lines.join('\n');
+}
+
+// ─────────────────────────────────────────────────────────────────────────────────────────────
+// Generated code, DDL and seed data (codegen/, sqlgen.ts, seed.ts)
+// ─────────────────────────────────────────────────────────────────────────────────────────────
+
+/** Generated text the AI surfaces return is cut here (about 40 KB), so one answer cannot flood a model's context. */
+export const MAX_GENERATED_CHARS = 40_000;
+/** Most seed rows per table the AI surfaces generate (they read the rows as tokens). */
+export const MAX_AI_SEED_ROWS = 20;
+export const DEFAULT_AI_SEED_ROWS = 5;
+
+export interface Generated {
+  /** `Prisma (schema.prisma) for 5 tables`. */
+  title: string;
+  /** Code block language. */
+  language: string;
+  /** The generated text, cut at a line end when longer than the limit. */
+  text: string;
+  /** Characters left out; 0 when the text is complete. */
+  omitted: number;
+  /** What the generator wants the reader to know (skipped tables, capped rows…). */
+  warnings: string[];
+}
+
+function bounded(text: string, max: number): { text: string; omitted: number } {
+  if (text.length <= max) return { text, omitted: 0 };
+  const cut = text.lastIndexOf('\n', max);
+  const end = cut > max / 2 ? cut : max;
+  return { text: text.slice(0, end), omitted: text.length - end };
+}
+
+/** A code generation target by id or label, ignoring case and punctuation (`Drizzle ORM`, `sqlalchemy`, `TypeScript`). */
+export function codegenTargetOf(value: unknown): CodegenTarget | undefined {
+  if (typeof value !== 'string') return undefined;
+  const key = (s: string) => s.toLowerCase().replace(/[^a-z0-9]/g, '');
+  const v = key(value);
+  if (!v) return undefined;
+  return CODEGEN_TARGETS.find((t) => t.id === v || key(t.label) === v) ?? CODEGEN_TARGETS.find((t) => key(t.label).startsWith(v));
+}
+
+function tableCount(model: SchemaModel, ids: readonly string[] | undefined): string {
+  return plural(ids?.length ?? model.entities.filter((e) => !e.external).length, 'table');
+}
+
+/** Another technology's schema code for the same database (codegen/), optionally for some tables only. */
+export function generateCodeFor(model: SchemaModel, target: CodegenTarget, ids?: readonly string[], max = MAX_GENERATED_CHARS): Generated {
+  const out = bounded(generateCode(model, target.id, { entityIds: ids }), max);
+  return { title: `${target.label} (${target.fileName}) for ${tableCount(model, ids)}`, language: target.language, ...out, warnings: [] };
+}
+
+/** CREATE statements for one SQL dialect (sqlgen.ts), optionally for some tables only. */
+export function generateDdlFor(model: SchemaModel, dialect: SqlDialect, options: { ids?: readonly string[]; ifNotExists?: boolean } = {}, max = MAX_GENERATED_CHARS): Generated {
+  const out = bounded(toDdl(model, { dialect, entityIds: options.ids, ifNotExists: options.ifNotExists }), max);
+  return { title: `${dialectLabel(dialect)} DDL for ${tableCount(model, options.ids)} (generated from the scanned schema: review before running)`, language: 'sql', ...out, warnings: [] };
+}
+
+export interface SeedRequest {
+  ids?: readonly string[];
+  /** Rows per table, 1 to {@link MAX_AI_SEED_ROWS} (default {@link DEFAULT_AI_SEED_ROWS}). */
+  rows?: number;
+  dialect?: SqlDialect;
+  format?: 'sql' | 'json';
+  seed?: number;
+}
+
+/** Referentially valid sample rows (seed.ts), few per table: INSERT statements or JSON fixtures. */
+export function generateSeedFor(model: SchemaModel, request: SeedRequest = {}, max = MAX_GENERATED_CHARS): Generated {
+  const rows = Math.max(1, Math.min(MAX_AI_SEED_ROWS, Math.floor(request.rows ?? DEFAULT_AI_SEED_ROWS) || DEFAULT_AI_SEED_ROWS));
+  const r = generateSeed(model, { rows, entityIds: request.ids, dialect: request.dialect ?? dialectOf(model, request.ids), format: request.format, seed: request.seed });
+  const total = r.tables.reduce((n, t) => n + t.rows, 0);
+  const what = r.format === 'json' ? 'JSON fixtures' : `${dialectLabel(r.dialect)} INSERT statements`;
+  // The SQL script lists the warnings in its header; JSON has no place for them.
+  const warnings = r.format === 'json' ? r.warnings : [];
+  return { title: `Seed data for ${plural(r.tables.length, 'table')}, ${plural(total, 'row')} (${what})`, language: r.format === 'json' ? 'json' : 'sql', ...bounded(r.text, max), warnings };
+}
+
+/** The plain-text answer of the generation tools: title, warnings, the code block, and how much was cut. */
+export function generatedText(g: Generated): string {
+  const fence = fenceFor(g.text);
+  const lines = [`${g.title}:`];
+  if (g.warnings.length) lines.push(...g.warnings.slice(0, 10).map((w) => `Note: ${w}`));
+  lines.push(`${fence}${g.language}`, g.text.replace(/\n$/, ''), fence);
+  if (g.omitted) lines.push(`Truncated: ${g.omitted} more characters not shown (limit ${Math.round(MAX_GENERATED_CHARS / 1000)} KB). Ask for fewer tables to get the rest.`);
   return lines.join('\n');
 }

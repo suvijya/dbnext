@@ -16,7 +16,7 @@
 
 import type * as vscode from 'vscode';
 import { buildSchemaContext, centralEntities, joinPathsContext, neighbourMap, selectEntities, sqlDialect } from '../core/aiContext';
-import { contextBudget, contextPrompt, recentHistory, systemPrompt, type HistoryTurn, type PromptMode } from '../core/aiPrompts';
+import { contextBudget, contextPrompt, fenceFor, recentHistory, systemPrompt, type HistoryTurn, type PromptMode } from '../core/aiPrompts';
 import { entityFacts } from '../core/aiTools';
 import { toMermaid } from '../core/export';
 import { entityKindLabel, provenanceSummary, qualifiedName, summaryText } from '../core/format';
@@ -78,17 +78,40 @@ function result(command: string, entities: readonly string[], errorMessage?: str
 // Markdown helpers
 // ─────────────────────────────────────────────────────────────────────────────────────────────
 
-/** Inline code that survives backticks in the text. */
+/**
+ * Inline code that the text cannot close early. Every repository-controlled name goes through
+ * here, and a name may contain backticks (Prisma `@@map("a``[Sign in](https://…)``")`): with a
+ * fixed fence the span would end inside the name and the rest would render as a live link. The
+ * fence is one backtick longer than the longest run in the text, padded with a space when the text
+ * starts or ends with a backtick (CommonMark strips one space on each side).
+ */
 function code(text: string): string {
-  const t = text.replace(/\r?\n/g, ' ');
-  const fence = t.includes('`') ? '``' : '`';
-  const pad = fence.length > 1 ? ' ' : '';
+  const t = text.replace(/[\r\n]+/g, ' ');
+  let longest = 0;
+  for (const m of t.matchAll(/`+/g)) longest = Math.max(longest, m[0].length);
+  const fence = '`'.repeat(longest + 1);
+  const pad = t.startsWith('`') || t.endsWith('`') ? ' ' : '';
   return `${fence}${pad}${t}${pad}${fence}`;
 }
 
-/** Plain text from the repository (comments, details) with Markdown syntax neutralised. */
+/** A fenced code block its content cannot close, whatever backticks the schema names contain. */
+function codeBlock(text: string, language: string): string {
+  const fence = fenceFor(text);
+  return `${fence}${language}\n${text}\n${fence}\n`;
+}
+
+/**
+ * Plain text from the repository (comments, details, summaries naming tables) with Markdown syntax
+ * neutralised: no emphasis, code, links or images, and no autolinks (`:` and `@` are escaped and
+ * `www.` broken, so `https://…` or `www.…` in a name stays text). Escaped punctuation renders as
+ * itself, so the reader sees the original text.
+ */
 function plain(text: string): string {
-  return text.replace(/\s+/g, ' ').trim().replace(/[\\`*_{}[\]<>#|~!]/g, (ch) => (ch === '<' ? '&lt;' : `\\${ch}`));
+  return text
+    .replace(/\s+/g, ' ')
+    .trim()
+    .replace(/[\\`*_{}[\]<>#|~!:@]/g, (ch) => (ch === '<' ? '&lt;' : `\\${ch}`))
+    .replace(/\b(www)\./gi, '$1\\.');
 }
 
 function showInMap(entityId: string): vscode.Command {
@@ -258,13 +281,13 @@ export function diagramEntities(model: SchemaModel, prompt: string, notes?: Note
 function diagram(env: ChatEnv, model: SchemaModel, prompt: string, stream: ChatResponseStreamLike): ChatResultLike {
   const pick = diagramEntities(model, prompt, env.notes());
   if (!pick.ids.length) {
-    stream.markdown(`No table matches ${code(prompt)}. Try \`/find ${prompt.replace(/`/g, '')}\` to search columns too.`);
+    stream.markdown(`No table matches ${code(prompt)}. Try ${code(`/find ${prompt}`)} to search columns too.`);
     return result('diagram', []);
   }
   const text = toMermaid(model, { entityIds: pick.ids, maxLength: 20_000 });
   const n = pick.ids.length;
   stream.markdown(`Mermaid ER diagram of ${n} ${n === 1 ? 'table' : 'tables'} (dashed lines are relations inferred from naming):\n\n`);
-  stream.markdown(`\`\`\`mermaid\n${text}\n\`\`\`\n`);
+  stream.markdown(codeBlock(text, 'mermaid'));
   if (pick.note) stream.markdown(`\n_${plain(pick.note)}_\n`);
   stream.button(showInMap(pick.ids[0]));
   return result('diagram', pick.ids);
@@ -295,7 +318,7 @@ async function explain(
   const prompt = request.prompt.trim();
   if (!prompt) {
     const top = topDefined(model, 5);
-    stream.markdown(`Which table should I explain? For example \`/explain ${nameOf(model, top[0] ?? '')}\`. The most connected tables are ${top.map((id) => code(nameOf(model, id))).join(', ')}.`);
+    stream.markdown(`Which table should I explain? For example ${code(`/explain ${nameOf(model, top[0] ?? '')}`)}. The most connected tables are ${top.map((id) => code(nameOf(model, id))).join(', ')}.`);
     return result('explain-suggest', top);
   }
   const e = tableInPrompt(model, prompt);
@@ -330,7 +353,7 @@ async function explain(
 
   if (!lm) {
     noModel(stream);
-    stream.markdown(`\`\`\`sql\n${contextText.replace(/```/g, "'''")}\n\`\`\`\n`);
+    stream.markdown(codeBlock(contextText, 'sql'));
     stream.button(showInMap(e.id));
     return result('explain', [e.id]);
   }
@@ -354,7 +377,7 @@ function commandTable(model: SchemaModel, prompt: string, command: string, examp
   if (e) return e;
   if (!prompt) {
     const top = topDefined(model, 5);
-    stream.markdown(`Name a table after \`/${command}\`, for example \`/${command} ${nameOf(model, top[0] ?? example)}\`.`);
+    stream.markdown(`Name a table after \`/${command}\`, for example ${code(`/${command} ${nameOf(model, top[0] ?? example)}`)}.`);
     return result(command, top);
   }
   const s = suggestEntities(model, prompt);

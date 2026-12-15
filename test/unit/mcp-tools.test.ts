@@ -23,7 +23,21 @@ describe('MCP tool definitions', () => {
   it('declares unique tools with object schemas and descriptions', () => {
     const names = MCP_TOOLS.map((t) => t.name);
     expect(new Set(names).size).toBe(names.length);
-    expect(names).toEqual(['schema_overview', 'list_tables', 'describe_table', 'search_schema', 'get_relations', 'find_join_path', 'delete_impact', 'lint_schema', 'get_diagram', 'rescan']);
+    expect(names).toEqual([
+      'schema_overview',
+      'list_tables',
+      'describe_table',
+      'search_schema',
+      'get_relations',
+      'find_join_path',
+      'delete_impact',
+      'lint_schema',
+      'get_diagram',
+      'generate_code',
+      'generate_ddl',
+      'generate_seed',
+      'rescan',
+    ]);
     for (const t of MCP_TOOLS) {
       expect(t.inputSchema.type).toBe('object');
       if (t.outputSchema) expect(t.outputSchema.type).toBe('object');
@@ -38,7 +52,7 @@ describe('MCP tool definitions', () => {
 describe('MCP instructions', () => {
   it('point agents at the join, impact and lint tools', () => {
     const text = mcpInstructions('shop');
-    for (const tool of ['find_join_path', 'delete_impact', 'lint_schema']) expect(text).toContain(tool);
+    for (const tool of ['find_join_path', 'delete_impact', 'lint_schema', 'generate_code', 'generate_ddl', 'generate_seed']) expect(text).toContain(tool);
   });
 });
 
@@ -257,6 +271,55 @@ describe('MCP tools', () => {
     const refused = await call('get_diagram', {}, ctx(big));
     expect(refused.isError).toBe(true);
     expect(refused.text).toContain('pass "tables"');
+  });
+
+  it('generate_code translates the schema into another technology, optionally for some tables', async () => {
+    const r = await call('generate_code', { target: 'prisma', tables: ['Order'] });
+    expect(r.isError).toBeUndefined();
+    expect(r.text.split('\n')[0]).toBe('Prisma (schema.prisma) for 1 table:');
+    expect(r.text).toContain('```prisma\n');
+    expect(r.text).toContain('model Order {');
+    expect(r.text).toContain('@@map("orders")');
+    expect(r.text).not.toContain('model User {');
+    expect((await call('generate_code', { target: 'Drizzle ORM' })).text).toMatch(/^Drizzle ORM \(schema\.ts\) for 5 tables:\n```typescript\n/);
+    expect((await call('generate_code', { target: 'cobol' })).text).toContain('Unknown "target" "cobol". Targets: prisma, drizzle');
+    expect((await call('generate_code', { target: 'zod', tables: ['nope'] })).isError).toBe(true);
+    expect((await call('generate_code', { target: 'zod' }, ctx(modelFrom({})))).text).toContain('nothing to generate from');
+  });
+
+  it('generate_ddl writes CREATE statements in the requested or project dialect', async () => {
+    const pg = await call('generate_ddl', { tables: ['users', 'orders'] });
+    expect(pg.text.split('\n')[0]).toBe('PostgreSQL DDL for 2 tables (generated from the scanned schema: review before running):');
+    expect(pg.text).toContain('CREATE TABLE orders (');
+    expect(pg.text).not.toContain('CREATE TABLE products');
+    const mssql = await call('generate_ddl', { dialect: 'mssql', tables: 'users' });
+    expect(mssql.text).toContain('SQL Server DDL for 1 table');
+    expect(mssql.text).toContain('IDENTITY');
+    expect((await call('generate_ddl', { if_not_exists: true, tables: ['users'] })).text).toContain('CREATE TABLE IF NOT EXISTS users');
+    expect((await call('generate_ddl', { dialect: 'oracle' })).isError).toBe(true);
+  });
+
+  it('generate_seed returns a few valid rows per table as SQL or JSON', async () => {
+    const sql = await call('generate_seed', { tables: ['orders'], rows: 2 });
+    expect(sql.text.split('\n')[0]).toBe('Seed data for 2 tables, 4 rows (PostgreSQL INSERT statements):');
+    expect(sql.text).toContain('INSERT INTO users');
+    expect(sql.text).toContain('INSERT INTO orders');
+    expect(sql.text).toBe((await call('generate_seed', { tables: ['orders'], rows: 2 })).text);
+    expect((await call('generate_seed', { tables: ['orders'], rows: 2, seed: 7 })).text).not.toBe(sql.text);
+    const json = await call('generate_seed', { tables: ['orders'], rows: 1, format: 'json' });
+    expect(json.text).toContain('Note: Also seeded a required parent table: users');
+    expect(JSON.parse(json.text.slice(json.text.indexOf('```json\n') + 8, json.text.lastIndexOf('\n```')))).toMatchObject({ users: [{ id: 1 }], orders: [{ user_id: 1 }] });
+    // Clamped to 20 rows per table, like every other numeric argument.
+    expect((await call('generate_seed', { tables: ['users'], rows: 500 })).text.split('\n')[0]).toBe('Seed data for 1 table, 20 rows (PostgreSQL INSERT statements):');
+    expect((await call('generate_seed', { rows: 'many' })).isError).toBe(true);
+    expect((await call('generate_seed', { dialect: 'sqlite', rows: 1 })).text).toContain('(SQLite INSERT statements)');
+  });
+
+  it('cuts generated output at about 40 KB and says so', async () => {
+    const big = modelFrom({ 'big.sql': Array.from({ length: 120 }, (_, i) => `CREATE TABLE t${i} (${Array.from({ length: 30 }, (_, c) => `c${c} varchar(200) NOT NULL DEFAULT 'x'`).join(', ')});`).join('\n') });
+    const r = await call('generate_ddl', {}, ctx(big));
+    expect(r.text.length).toBeLessThan(41_000);
+    expect(r.text).toMatch(/\n```\nTruncated: \d+ more characters not shown \(limit 40 KB\)\. Ask for fewer tables to get the rest\.$/);
   });
 
   it('rescan reports what changed', async () => {
