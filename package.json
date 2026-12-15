@@ -64,7 +64,11 @@
   "browser": "./dist/web/extension.js",
   "capabilities": {
     "untrustedWorkspaces": {
-      "supported": true
+      "supported": "limited",
+      "description": "In Restricted Mode DBNext maps the workspace as usual, but ignores the workspace value of \"dbnext.export.sourceLinkBase\" (where exported pages link \"Go to definition\"); the schema history needs a trusted workspace.",
+      "restrictedConfigurations": [
+        "dbnext.export.sourceLinkBase"
+      ]
     },
     "virtualWorkspaces": true
   },

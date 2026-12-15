@@ -9,6 +9,7 @@ import { buildInteractiveHtml } from '../core/htmlExport';
 import type { SchemaModel } from '../core/model';
 import { NOTES_PATH, parseNotes } from '../core/notes';
 import { VIEWS_PATH, parseViews } from '../core/views';
+import { readProjectText } from './safeRead';
 
 export interface CliHtmlOptions {
   /** Already validated with normalizeSourceLinkBase. */
@@ -18,6 +19,8 @@ export interface CliHtmlOptions {
   /** Folder holding main.js and main.css (default: `webview` next to the CLI bundle). */
   bundleDir?: string;
   now?: Date;
+  /** Hears why an existing notes / views file was not read (symbolic link, special file, too large). */
+  warn?: (message: string) => void;
 }
 
 /** Thrown when dist/webview is missing; `main` prints the message without a stack trace. */
@@ -32,19 +35,18 @@ function readBundleFile(dir: string, name: string): string {
   }
 }
 
-function readOptional(root: string | undefined, path: string): string | undefined {
+/** A project file through the safe reader (see safeRead.ts): never follows links into FIFOs or devices. */
+function readOptional(root: string | undefined, path: string, warn?: (message: string) => void): string | undefined {
   if (!root) return undefined;
-  try {
-    return readFileSync(join(root, ...path.split('/')), 'utf8');
-  } catch {
-    return undefined;
-  }
+  const { text, skipped } = readProjectText(root, path);
+  if (skipped) warn?.(skipped);
+  return text;
 }
 
 export function renderInteractiveHtml(model: SchemaModel, options: CliHtmlOptions = {}): string {
   const dir = options.bundleDir ?? join(__dirname, 'webview');
-  const notes = readOptional(options.root, NOTES_PATH);
-  const views = readOptional(options.root, VIEWS_PATH);
+  const notes = readOptional(options.root, NOTES_PATH, options.warn);
+  const views = readOptional(options.root, VIEWS_PATH, options.warn);
   return buildInteractiveHtml({
     model,
     notes: notes === undefined ? undefined : parseNotes(notes),

@@ -1,5 +1,5 @@
 import * as vscode from 'vscode';
-import { mcpClientConfig, type McpClientKind } from '../core/mcpConfig';
+import { commandShell, mcpClientConfig, type McpClientKind } from '../core/mcpConfig';
 
 /**
  * Node-host-only MCP integration (swapped for mcpIntegrationWeb.ts in the browser build): the
@@ -106,8 +106,9 @@ async function copyMcpConfig(context: vscode.ExtensionContext): Promise<void> {
   ).then((p) => p?.folder);
   if (!folder) return;
   const builtIn = !!mcpApi();
+  const posix = process.platform !== 'win32';
   const items: ClientItem[] = [
-    { label: 'Claude Code', description: 'claude mcp add … command to run in a terminal', client: 'claude' },
+    { label: 'Claude Code', description: `claude mcp add … command to run in ${commandShell(posix)}`, client: 'claude' },
     { label: 'Cursor, Windsurf, Claude Desktop, other clients', description: '"mcpServers" JSON block', client: 'json' },
     {
       label: 'VS Code (.vscode/mcp.json)',
@@ -123,15 +124,35 @@ async function copyMcpConfig(context: vscode.ExtensionContext): Promise<void> {
   const pick = await vscode.window.showQuickPick(items, { title: 'DBNext: copy the MCP server config for…' });
   if (!pick) return;
   const multiRoot = (vscode.workspace.workspaceFolders?.length ?? 0) > 1;
-  const text = mcpClientConfig(pick.client, {
+  const launch = {
     cliPath: cliPath(context),
     folder: folder.uri.fsPath,
     folderVariable: multiRoot ? `\${workspaceFolder:${folder.name}}` : '${workspaceFolder}',
-    posix: process.platform !== 'win32',
-  });
+    posix,
+  };
+  let client = pick.client;
+  let text = mcpClientConfig(client, launch);
+  if (text === undefined) {
+    // A path that cannot be pasted into a shell safely (control characters; on Windows % & | < > ^):
+    // no command line, but the JSON config, which Claude Code also reads from the project's .mcp.json.
+    const copyJson = 'Copy JSON Config';
+    const choice = await vscode.window.showWarningMessage(
+      `DBNext: the folder or extension path contains characters that are not safe to paste into ${commandShell(posix)}, so no command was copied. Use the JSON config instead: Claude Code reads it from a .mcp.json file in the project folder.`,
+      copyJson,
+    );
+    if (choice !== copyJson) return;
+    client = 'json';
+    text = mcpClientConfig(client, launch) as string;
+  }
   await vscode.env.clipboard.writeText(text);
   const where =
-    pick.client === 'claude' ? 'Run it in a terminal in the project folder' : pick.client === 'vscode' ? 'Paste it into .vscode/mcp.json' : "Paste it into the client's MCP configuration (Cursor: .cursor/mcp.json)";
+    client === 'claude'
+      ? `Run it in ${commandShell(posix)} in the project folder`
+      : client === 'vscode'
+        ? 'Paste it into .vscode/mcp.json'
+        : pick.client === 'claude'
+          ? 'Save it as .mcp.json in the project folder'
+          : "Paste it into the client's MCP configuration (Cursor: .cursor/mcp.json)";
   void vscode.window.showInformationMessage(
     `DBNext: MCP server config copied. ${where}. It runs "node" (Node.js must be on PATH) and points into this DBNext version's folder, so copy it again after DBNext updates.`,
   );
