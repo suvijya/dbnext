@@ -13,7 +13,7 @@ import type { SchemaModel } from '../core/model';
 import { qualifiedName } from '../core/format';
 import type { Diagram } from './diagram';
 import type { SidePanel } from './sidePanel';
-import { button, el } from './dom';
+import { button, el, keyboardTakenByOverlay } from './dom';
 import { icon, uiIcon } from './icons';
 import { applyHighlight } from './modeHighlight';
 import { ImpactMode } from './impact';
@@ -21,6 +21,7 @@ import { PathMode } from './pathMode';
 import { post } from './vscode';
 
 export interface QueryModesHost {
+  /** The schema the modes work on: the live one, or the one of the commit shown (without the ghosts of what it removed). */
   getModel(): SchemaModel | null;
   /** Entities currently drawn (filters, focus mode and saved views applied). */
   getVisibleIds(): ReadonlySet<string> | undefined;
@@ -86,10 +87,13 @@ export class QueryModes {
 
   /** Diagram hook: a table was clicked (or activated with Enter). True when the mode consumed it. */
   onNodeClick(id: string, ev: MouseEvent | KeyboardEvent): boolean {
+    // A table drawn only as the ghost of one a past commit removed is not part of the schema the modes work on.
+    const known = !!this.host.getModel()?.entities.some((e) => e.id === id);
     if (this.mode === 'path') {
-      this.path.toggle(id);
+      if (known) this.path.toggle(id);
       return true;
     }
+    if (!known) return false;
     if (ev.ctrlKey || ev.metaKey) {
       const seed = this.mode === 'impact' ? this.impact.rootId : this.host.getSelection();
       this.enterPath(seed && seed !== id ? [seed, id] : [id]);
@@ -205,8 +209,7 @@ export class QueryModes {
 
   private onKey(e: KeyboardEvent): void {
     if (isFormField(e.target) || e.ctrlKey || e.metaKey || e.altKey) return;
-    // Leave the keys to the diff view and open toolbar popovers.
-    if (document.querySelector('.diff-view:not([hidden]), .tb-popover:not([hidden])')) return;
+    if (keyboardTakenByOverlay()) return;
     if (e.key === 'Escape') {
       if (!this.mode) return;
       e.preventDefault();

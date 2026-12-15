@@ -15,7 +15,7 @@ import type { DiffCounts, SchemaDiff } from '../core/diff';
 import type { SchemaModel } from '../core/model';
 import type { CardMetrics } from './cardLayout';
 import type { Diagram } from './diagram';
-import { button, clear, el, svg, svgText } from './dom';
+import { button, clear, el, keyboardTakenByOverlay, svg, svgText } from './dom';
 import type { VisibleGraph } from './graphModel';
 import { placeNodes, type Pos } from './historyLayout';
 import {
@@ -190,7 +190,7 @@ export class TimeMachine {
     document.body.appendChild(this.tooltip);
 
     window.addEventListener('keydown', (e) => {
-      if ((e.key === 'h' || e.key === 'H') && !e.ctrlKey && !e.metaKey && !e.altKey && !isFormField(e.target) && this.available) {
+      if ((e.key === 'h' || e.key === 'H') && !e.ctrlKey && !e.metaKey && !e.altKey && !isFormField(e.target) && !keyboardTakenByOverlay() && this.available) {
         e.preventDefault();
         this.toggle();
       }
@@ -264,6 +264,18 @@ export class TimeMachine {
       if (!this.livePos.has(n.id)) this.placed.set(n.id, out.get(n.id)!);
     }
     return out;
+  }
+
+  /**
+   * The live map was laid out again while a commit is shown (column mode or direction changed):
+   * tables that exist now take their new places and the ghosts of removed ones are placed afresh.
+   */
+  setLiveLayout(positions: ReadonlyMap<string, Pos>, sizes: ReadonlyMap<string, { width: number; height: number }>): void {
+    if (!this.viewing) return;
+    this.livePos = new Map(positions);
+    this.placed.clear();
+    this.sizes.clear();
+    for (const [id, s] of sizes) this.sizes.set(id, s);
   }
 
   /** Adds the change highlighting to the freshly rendered diagram (no-op for the live model). */
