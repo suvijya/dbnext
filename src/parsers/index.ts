@@ -41,6 +41,11 @@ import { sqlmodelParser } from './sqlmodel';
 import { tortoiseParser } from './tortoise';
 import { typeormParser } from './typeorm';
 import { zmodelParser } from './zmodel';
+import { convexParser } from './convex';
+import { gelParser } from './gel';
+import { atlasParser } from './atlas';
+import { piccoloParser } from './piccolo';
+import { ponyParser } from './pony';
 
 export const parsers: readonly SchemaParser[] = [
   // Schema languages and migrations
@@ -83,6 +88,11 @@ export const parsers: readonly SchemaParser[] = [
   graphqlParser,
   zmodelParser,
   mongovalidatorParser,
+  convexParser,
+  gelParser,
+  atlasParser,
+  piccoloParser,
+  ponyParser,
 ];
 
 export const registry: ParserRegistry = { parsers, engines: engineDetector };

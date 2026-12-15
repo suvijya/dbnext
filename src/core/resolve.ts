@@ -1100,7 +1100,9 @@ class Linker {
 
   resolve(ref: EntityRef, kind: SourceKind, ctx?: WEntity): WEntity | undefined {
     this.guessed = false;
-    const preferDoc = ctx ? ctx.kind === 'collection' : kind === 'mongoose';
+    // Sources that only produce document collections resolve their own (context-free) refs to
+    // collections first, so a Convex `users` table is not mistaken for a SQL `users` table.
+    const preferDoc = ctx ? ctx.kind === 'collection' : kind === 'mongoose' || kind === 'convex';
     const schema = normalizeSchema(ref.schema);
     if (ref.model) {
       const hit = this.model(ref.model, kind, ref.name, schema, ctx);

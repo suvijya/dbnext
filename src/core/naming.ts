@@ -258,6 +258,7 @@ export function shortName(qualified: string): string {
  * | sequelize                              | `UserProfiles`             |
  * | mongoose                               | `userprofiles`             |
  * | typeorm, mikroorm, jpa, doctrine       | `user_profile`             |
+ * | piccolo                                | `user_profile`             |
  * | django (`appLabel` = `blog`)           | `blog_userprofile`         |
  * | sqlmodel, peewee, tortoise             | `userprofile`              |
  * | prisma, efcore and everything else     | `UserProfile`              |
@@ -279,6 +280,7 @@ export function defaultTableName(kind: SourceKind, model: string, opts: { appLab
     case 'mikroorm':
     case 'jpa':
     case 'doctrine':
+    case 'piccolo':
       return snakeCase(name);
     case 'django':
       return opts.appLabel ? `${opts.appLabel.toLowerCase()}_${name.toLowerCase()}` : name.toLowerCase();

@@ -48,6 +48,11 @@ export const SOURCE_KINDS = [
   'graphql',
   'zenstack',
   'mongovalidator',
+  'convex',
+  'gel',
+  'atlas',
+  'piccolo',
+  'pony',
 ] as const;
 
 /** Technology a schema definition was read from. Also used by the `dbnext.disabledSources` setting. */
@@ -87,6 +92,11 @@ export const SOURCE_LABELS: Readonly<Record<SourceKind, string>> = {
   graphql: 'GraphQL SDL',
   zenstack: 'ZenStack',
   mongovalidator: 'MongoDB validator',
+  convex: 'Convex',
+  gel: 'Gel / EdgeDB',
+  atlas: 'Atlas HCL',
+  piccolo: 'Piccolo',
+  pony: 'Pony ORM',
 };
 
 export const ENGINE_IDS = [
@@ -110,6 +120,8 @@ export const ENGINE_IDS = [
   'duckdb',
   'snowflake',
   'bigquery',
+  'convex',
+  'gel',
 ] as const;
 
 /** A database management system the project uses. */
@@ -145,6 +157,8 @@ export const ENGINES: Readonly<Record<EngineId, { label: string; category: Engin
   duckdb: { label: 'DuckDB', category: 'analytics' },
   snowflake: { label: 'Snowflake', category: 'analytics' },
   bigquery: { label: 'BigQuery', category: 'analytics' },
+  convex: { label: 'Convex', category: 'document' },
+  gel: { label: 'Gel (EdgeDB)', category: 'relational' },
 };
 
 // ─────────────────────────────────────────────────────────────────────────────────────────────

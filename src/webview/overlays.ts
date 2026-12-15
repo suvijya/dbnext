@@ -17,6 +17,7 @@ const SUPPORTED: SourceKind[] = [
   'sql', 'dbml', 'prisma', 'typeorm', 'mikroorm', 'drizzle', 'sequelize', 'mongoose', 'knex', 'kysely',
   'django', 'sqlalchemy', 'sqlmodel', 'peewee', 'tortoise', 'rails', 'laravel', 'doctrine', 'gorm',
   'ent', 'bun', 'jpa', 'exposed', 'liquibase', 'efcore', 'ecto', 'seaorm', 'diesel',
+  'convex', 'gel', 'atlas', 'piccolo', 'pony',
 ];
 
 export class Overlays {
