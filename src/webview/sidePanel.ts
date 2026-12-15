@@ -20,6 +20,8 @@ import {
   summaryText,
 } from '../core/format';
 import { button, el } from './dom';
+import type { LintFinding } from '../core/lint';
+import { healthSection } from './health';
 import { uiIcon } from './icons';
 import { degrees } from './graphModel';
 import { standalone } from './host';
@@ -42,6 +44,7 @@ export class SidePanel {
   private readonly titleEl: HTMLElement;
   private model: SchemaModel | null = null;
   private notes: Notes = emptyNotes();
+  private findings: readonly LintFinding[] = [];
   /** Columns whose note editor is open (entityId\0column). */
   private readonly editing = new Set<string>();
 
@@ -56,6 +59,11 @@ export class SidePanel {
 
   setNotes(notes: Notes): void {
     this.notes = notes;
+  }
+
+  /** Schema Doctor findings, shown in the "Health" section of the selected table. */
+  setFindings(findings: readonly LintFinding[]): void {
+    this.findings = findings;
   }
 
   /** True while the user is typing in a note field (the host defers re-rendering then). */
@@ -150,6 +158,9 @@ export class SidePanel {
       });
       body.appendChild(el('div', { class: 'side-filelink' }, [link]));
     }
+
+    const health = healthSection(this.findings, e.id, (ref) => this.cb.onOpenRef(ref));
+    if (health) body.appendChild(health);
 
     // Columns
     if (e.columns.length) {

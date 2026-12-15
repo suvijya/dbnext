@@ -1,5 +1,6 @@
 import * as vscode from 'vscode';
 import type { SchemaDiff } from '../core/diff';
+import type { LintFinding } from '../core/lint';
 import type { SchemaModel, SourceRef } from '../core/model';
 import { sanitizeNotes, type Notes } from '../core/notes';
 import { sanitizeViews, type SavedView } from '../core/views';
@@ -28,6 +29,8 @@ export interface MapHost {
   openSql(sql: string): Promise<void>;
   /** Webview messages the panel does not handle itself (e.g. schema history); `message` is unvalidated. */
   receiveOther?(message: { type?: unknown; [key: string]: unknown }, panel: MapPanel): void;
+  /** Schema Doctor findings for the current model (empty when linting is disabled). */
+  getLintFindings?(): readonly LintFinding[];
 }
 
 export interface ShowOptions {
@@ -96,6 +99,7 @@ export class MapPanel implements vscode.Disposable {
   private sentStatus: string | undefined;
   private sentNotes: Notes | undefined;
   private sentViews: SavedView[] | undefined;
+  private sentLint: readonly LintFinding[] | undefined;
   private readonly disposables: vscode.Disposable[] = [];
 
   private constructor(
@@ -173,13 +177,21 @@ export class MapPanel implements vscode.Disposable {
       this.sentViews = views;
       const focus = this.pendingFocus;
       this.pendingFocus = undefined;
-      this.post({ type: 'model', model, layout: this.host.getLayout(), notes, views, ...(focus ? { focus } : {}) });
+      this.sentLint = this.host.getLintFindings?.();
+      const lint = this.sentLint ? { lint: [...this.sentLint] } : {};
+      this.post({ type: 'model', model, layout: this.host.getLayout(), notes, views, ...(focus ? { focus } : {}), ...lint });
     } else if (this.sentModel && this.host.getViews() !== this.sentViews) {
       this.sentViews = this.host.getViews();
       this.post({ type: 'views', views: this.sentViews });
     } else if (this.sentModel && notes !== this.sentNotes) {
       this.sentNotes = notes;
       this.post({ type: 'notes', notes });
+    }
+    // Lint settings changed without a new model: send the findings alone, the diagram stays.
+    const findings = this.host.getLintFindings?.();
+    if (this.sentModel && findings && findings !== this.sentLint) {
+      this.sentLint = findings;
+      this.post({ type: 'lint', findings: [...findings] });
     }
   }
 

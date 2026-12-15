@@ -6,6 +6,8 @@ import type { SchemaModel, SourceRef } from '../core/model';
 import { sanitizeLayout, type Layout, type MapStatus } from '../core/protocol';
 import { globGroup, includePatterns, type ParserRegistry } from '../core/scan';
 import { CACHE_SETTINGS, SCAN_SETTINGS, readConfig, type DbNextConfig } from './config';
+import { SchemaDoctor } from './diagnostics';
+import type { LintFinding } from '../core/lint';
 import { savePngFile, saveSvgFile, writeMarkdown } from './exporter';
 import { exportInteractiveHtml } from './htmlExporter';
 import { WORKING_TREE, pickComparison, scanAtRef } from './gitRef';
@@ -71,6 +73,7 @@ export class Controller implements MapHost, vscode.Disposable {
   private readonly treeView: vscode.TreeView<SchemaNode>;
   private readonly statusBar = new StatusBar();
   private readonly changed = new vscode.EventEmitter<void>();
+  private readonly doctor: SchemaDoctor;
   private cts: vscode.CancellationTokenSource | undefined;
   private timer: ReturnType<typeof setTimeout> | undefined;
   private manualPending = false;
@@ -91,8 +94,16 @@ export class Controller implements MapHost, vscode.Disposable {
     this.scanner = new Scanner(registry, this.log);
     this.treeView = vscode.window.createTreeView('dbnext.schema', { treeDataProvider: this.tree, showCollapseAll: true });
     this.history = new SchemaHistory({ host: this, scanner: this.scanner, registry, log: this.log });
+    this.doctor = new SchemaDoctor({
+      getModel: () => this.model,
+      onDidChange: this.onDidChange,
+      resolveFile: (file) => this.resolveFile(file),
+      openSource: (ref) => this.openSource(ref, false),
+      refresh: () => this.changed.fire(),
+    });
     this.disposables.push(
       this.history,
+      this.doctor,
       this.log,
       this.tree,
       this.treeView,
@@ -405,6 +416,10 @@ export class Controller implements MapHost, vscode.Disposable {
 
   getNotes(): Notes {
     return this.notes;
+  }
+
+  getLintFindings(): readonly LintFinding[] {
+    return this.doctor.findings();
   }
 
   saveNotes(notes: Notes): void {

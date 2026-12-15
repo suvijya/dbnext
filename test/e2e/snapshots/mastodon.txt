@@ -17,7 +17,7 @@ entities: 140
   account_warning_presets [table]: id, created_at, text, title, updated_at, action_category
   account_warnings [table]: id, account_id, action, created_at, overruled_at, report_id, status_ids, target_account_id, text, updated_at
   accounts [table]: id, actor_type, also_known_as, attribution_domains, avatar_content_type, avatar_description, avatar_file_name, avatar_file_size, avatar_remote_url, avatar_storage_schema_version, avatar_updated_at, collections_url, created_at, discoverable, display_name, domain, feature_approval_policy, featured_collection_url, fields, followers_url, following_url, header_content_type, header_description, header_file_name, header_file_size, header_remote_url, header_storage_schema_version, header_updated_at, hide_collections, id_scheme, inbox_url, indexable, last_webfingered_at, locked, memorial, moved_to_account_id, note, outbox_url, protocol, public_key, requested_deletion_at, requested_review_at, reviewed_at, sensitized_at, shared_inbox_url, show_featured, show_media, show_media_replies, silenced_at, suspended_at, suspension_origin, trendable, updated_at, uri, url, username
-  accounts_tags [table]: id, account_id, tag_id
+  accounts_tags [table]: account_id, tag_id
   action_logs [table]: account_id, moderation_subscription_id
   admin_action_logs [table]: id, account_id, action, created_at, human_identifier, moderation_subscription_id, permalink, recorded_changes, recorded_changes_format, route_param, target_id, target_type, updated_at
   admin_server_checks [table]: id, key, status, severity, ignored, data, checked_at, created_at, updated_at
@@ -96,7 +96,7 @@ entities: 140
   preview_card_providers [table]: id, created_at, domain, icon_content_type, icon_file_name, icon_file_size, icon_updated_at, requested_review_at, reviewed_at, trendable, updated_at
   preview_card_trends [table]: id, allowed, language, preview_card_id, rank, score
   preview_cards [table]: id, author_account_id, author_name, author_url, blurhash, created_at, description, embed_url, height, html, image_content_type, image_description, image_file_name, image_file_size, image_storage_schema_version, image_updated_at, language, link_type, max_score, max_score_at, provider_name, provider_url, published_at, title, trendable, type, unverified_author_account_id, updated_at, url, width
-  preview_cards_statuses [table]: id, preview_card_id, status_id, url
+  preview_cards_statuses [table]: preview_card_id, status_id, url
   providers [table]: 
   push_subscriptions [table]: user_id, access_token_id
   quotes [table]: id, account_id, activity_uri, approval_uri, created_at, legacy, quoted_account_id, quoted_status_id, state, status_id, updated_at
@@ -119,7 +119,7 @@ entities: 140
   status_stats [table]: id, created_at, favourites_count, quotes_count, reblogs_count, replies_count, status_id, untrusted_favourites_count, untrusted_reblogs_count, updated_at
   status_trends [table]: id, account_id, allowed, language, rank, score, status_id
   statuses [table]: id, account_id, application_id, conversation_id, created_at, deleted_at, edited_at, fetched_replies_at, in_reply_to_account_id, in_reply_to_id, language, local, ordered_media_attachment_ids, poll_id, quote_approval_policy, reblog_of_id, reply, sensitive, spoiler_text, text, trendable, updated_at, uri, url, visibility
-  statuses_tags [table]: id, status_id, tag_id
+  statuses_tags [table]: status_id, tag_id
   subscriptions [table]: provider_id, fasp_provider_id
   tag_follows [table]: id, account_id, created_at, tag_id, updated_at
   tag_trends [table]: id, allowed, language, rank, score, tag_id

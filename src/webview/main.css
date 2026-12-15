@@ -1111,3 +1111,63 @@ body {
 .view-row { display: flex; align-items: center; }
 .view-row .tb-menu-item { flex: 1; }
 .view-save { display: flex; gap: 4px; padding: 6px; }
+
+/* Schema Doctor: "Health" section of the side panel and card badges */
+.health-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.health-item {
+  margin: 0 0 8px;
+  padding: 2px 0 2px 8px;
+  border-left: 2px solid var(--vscode-editorInfo-foreground, var(--vscode-panel-border, currentColor));
+  font-size: 12px;
+}
+
+.health-item.sev-warning { border-left-color: var(--vscode-editorWarning-foreground, #cca700); }
+.health-item.sev-error { border-left-color: var(--vscode-editorError-foreground, #f14c4c); }
+
+.health-sev {
+  margin-right: 6px;
+  font-weight: 600;
+}
+
+.sev-info .health-sev { color: var(--vscode-editorInfo-foreground, var(--vscode-foreground)); }
+.sev-warning .health-sev { color: var(--vscode-editorWarning-foreground, #cca700); }
+.sev-error .health-sev { color: var(--vscode-editorError-foreground, #f14c4c); }
+
+.health-hint {
+  margin-top: 2px;
+  color: var(--vscode-descriptionForeground);
+}
+
+.health-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 2px;
+}
+
+.health-rule {
+  font-family: var(--vscode-editor-font-family, monospace);
+  font-size: 11px;
+  color: var(--vscode-descriptionForeground);
+}
+
+.card-health-dot {
+  stroke: var(--vscode-editor-background, #fff);
+  stroke-width: 1.5;
+}
+
+.card-health.sev-warning .card-health-dot { fill: var(--vscode-editorWarning-foreground, #cca700); }
+.card-health.sev-error .card-health-dot { fill: var(--vscode-editorError-foreground, #f14c4c); }
+
+.card-health-text {
+  fill: var(--vscode-editor-background, #fff);
+  font-size: 10px;
+  font-weight: 700;
+  pointer-events: none;
+}

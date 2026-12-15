@@ -17,6 +17,7 @@ import { DEFAULT_EXCLUDES, decodeText, globToRegExp, includePatterns, parseFile 
 import { registry } from '../parsers';
 import { MissingBundleError, renderInteractiveHtml } from './html';
 import { runMcp } from './mcp';
+import { runLint } from './lint';
 
 const FORMATS = ['md', 'mermaid', 'dbml', 'plantuml', 'json', 'html'] as const;
 type Format = (typeof FORMATS)[number];
@@ -25,6 +26,7 @@ const MAX_FILE_BYTES = 2048 * 1024;
 const SKIP_DIRS = new Set(['.git', 'node_modules']);
 const USAGE = `Usage: dbnext scan <dir> [--format md|mermaid|dbml|plantuml|json|html] [--out file]
        dbnext mcp [dir]    MCP server on stdio for AI coding agents (dbnext mcp --help)
+       dbnext lint <dir> [--format text|json|sarif] [--fail-on error|warning|info|never] [--out file]
 
   --format, -f  Output format (default: md); html is a self-contained interactive map
   --out, -o     Write to a file instead of stdout
@@ -109,6 +111,7 @@ export function main(argv: string[]): number | Promise<number> {
     return cmd ? 0 : 1;
   }
   if (cmd === 'mcp') return runMcp(args, (root) => scanDirectory(root));
+  if (cmd === 'lint') return runLint(args, (root) => scanDirectory(root));
   if (cmd !== 'scan') {
     process.stderr.write(`dbnext: unknown command '${cmd}'\n\n${USAGE}`);
     return 1;
