@@ -12,8 +12,9 @@ import {
 import { compactModel, firstLine, type HistoryCommit, type HistoryEvent } from '../core/historyTypes';
 import type { SourceKind } from '../core/model';
 import { decodeText, globToRegExp, includePatterns, parseFile, type ParserRegistry } from '../core/scan';
-import { readConfig, type DbNextConfig } from './config';
-import { getGit, pickRepository, relativeToRepo, type GitApi, type GitChange, type GitCommit, type GitRepository } from './gitRef';
+import { readConfig, SCAN_SETTINGS, type DbNextConfig } from './config';
+import { getGit, gitAvailable, pickRepository, relativeToRepo, type GitApi, type GitChange, type GitCommit, type GitRepository } from './gitRef';
+import { nodeExtensionHost } from './hostEnv';
 import type { Log } from './log';
 import { MapPanel, type MapHost } from './mapPanel';
 import { excludeMatcher, type Scanner } from './scanner';
@@ -26,12 +27,16 @@ const STATUS_INTENT_TO_ADD = 9;
 
 const PROGRESS_INTERVAL_MS = 150;
 const CHANGE_CACHE_LIMIT = 5000;
+/** A loaded timeline is re-read this long after the last scan-setting change (settings are often edited in bursts). */
+const REFRESH_DELAY_MS = 500;
 
 export interface SchemaHistoryDeps {
   host: MapHost;
   scanner: Scanner;
   registry: ParserRegistry;
-  log: Log;
+  log: Pick<Log, 'info' | 'error'>;
+  /** Overrides REFRESH_DELAY_MS (tests). */
+  refreshDelayMs?: number;
 }
 
 /** `dbnext.history.maxCommits`: how many schema-changing commits the timeline shows (2-200, default 30). */
@@ -41,11 +46,12 @@ export function readMaxCommits(): number {
 }
 
 /**
- * Git history needs the desktop host, the built-in Git extension and a trusted workspace (git runs
- * repository hooks and config); elsewhere the feature hides itself.
+ * Git history needs a Node extension host (desktop, or a remote window even when its UI is a
+ * browser), the built-in Git extension and a trusted workspace (git runs repository hooks and
+ * config); elsewhere the feature hides itself.
  */
 export function historyAvailable(): boolean {
-  return vscode.env.uiKind !== vscode.UIKind.Web && vscode.workspace.isTrusted && !!vscode.extensions.getExtension('vscode.git');
+  return vscode.workspace.isTrusted && gitAvailable();
 }
 
 function toMillis(date: unknown): number | undefined {
@@ -80,24 +86,37 @@ function toPathChanges(repo: GitRepository, changes: readonly GitChange[], worki
  * `DBNext: Show Schema History`: reads the schema at the last commits that changed it and streams
  * the snapshots to the DB Map's timeline. Read-only and local: blobs and diffs come from the
  * built-in Git extension; nothing is fetched. Parse results and commit diffs are cached for the
- * session (commits never change), so reopening the history after a new commit is quick.
+ * session (commits never change), so reopening the history after a new commit is quick. The parse
+ * results depend on the scan settings and the workspace folders, so changing those starts a new cache.
  */
 export class SchemaHistory implements vscode.Disposable {
-  private readonly outcomes = new OutcomeCache();
+  private outcomes = new OutcomeCache();
   private readonly changeCache = new Map<string, PathChange[]>();
   private cts: vscode.CancellationTokenSource | undefined;
   private runId = 0;
   /** The panel whose webview last asked whether history is available (its timeline exists). */
   private probed: MapPanel | undefined;
-  private openWhenReady = false;
+  /** The panel `show()` opened before its webview had loaded: its first probe opens the timeline. */
+  private openWhenReady: MapPanel | undefined;
+  /** The panel the timeline was last read for, and from which repository (reused when it is refreshed). */
+  private loaded: { panel: MapPanel; repo: GitRepository } | undefined;
+  private refreshTimer: ReturnType<typeof setTimeout> | undefined;
   private readonly disposables: vscode.Disposable[] = [];
 
   constructor(private readonly deps: SchemaHistoryDeps) {
-    this.disposables.push(vscode.workspace.onDidGrantWorkspaceTrust(() => this.sendAvailability()));
+    this.disposables.push(
+      vscode.workspace.onDidGrantWorkspaceTrust(() => this.sendAvailability()),
+      vscode.workspace.onDidChangeConfiguration((e) => {
+        if (SCAN_SETTINGS.some((s) => e.affectsConfiguration(s))) this.invalidate(true);
+      }),
+      vscode.workspace.onDidChangeWorkspaceFolders(() => this.invalidate(false)),
+    );
   }
 
   dispose(): void {
     this.cts?.cancel();
+    if (this.refreshTimer) clearTimeout(this.refreshTimer);
+    this.refreshTimer = undefined;
     for (const d of this.disposables.splice(0)) d.dispose();
   }
 
@@ -105,8 +124,8 @@ export class SchemaHistory implements vscode.Disposable {
   show(): void {
     if (!historyAvailable()) {
       void vscode.window.showInformationMessage(
-        vscode.env.uiKind === vscode.UIKind.Web
-          ? 'DBNext: the schema history needs the desktop version of VS Code.'
+        !nodeExtensionHost()
+          ? 'DBNext: the schema history reads git, which needs desktop VS Code or a remote window; VS Code in the browser alone cannot run git.'
           : !vscode.workspace.isTrusted
             ? 'DBNext: the schema history reads git history, which is only available in a trusted workspace.'
             : 'DBNext: the schema history needs the built-in Git extension.',
@@ -115,10 +134,13 @@ export class SchemaHistory implements vscode.Disposable {
     }
     const panel = MapPanel.show(this.deps.host);
     if (this.probed === panel && !panel.isDisposed) {
+      this.openWhenReady = undefined;
       panel.send({ type: 'history', event: { kind: 'open' } });
       void this.run(panel);
     } else {
-      this.openWhenReady = true; // the webview probes as soon as it has loaded
+      // The webview probes as soon as it has loaded. Tied to this panel: if it is closed before
+      // that, the next DB Map does not open the timeline (and read git) by itself.
+      this.openWhenReady = panel;
     }
   }
 
@@ -131,8 +153,10 @@ export class SchemaHistory implements vscode.Disposable {
         this.probed = panel;
         const available = historyAvailable();
         panel.send({ type: 'history', event: { kind: 'availability', available } });
-        if (this.openWhenReady && available) {
-          this.openWhenReady = false;
+        const pending = this.openWhenReady;
+        if (pending?.isDisposed) this.openWhenReady = undefined;
+        if (pending === panel && available) {
+          this.openWhenReady = undefined;
           panel.send({ type: 'history', event: { kind: 'open' } });
           void this.run(panel);
         }
@@ -152,7 +176,39 @@ export class SchemaHistory implements vscode.Disposable {
     if (panel && !panel.isDisposed) panel.send({ type: 'history', event: { kind: 'availability', available: historyAvailable() } });
   }
 
-  private async run(panel: MapPanel): Promise<void> {
+  /**
+   * Forgets the parse results: they were made with the old settings (disabled sources, size limit,
+   * excludes) or display paths (workspace folders). A new cache object, so a walk still running
+   * cannot refill it with stale results. After a settings change, a timeline that was read into a
+   * DB Map that is still open is read again with the same repository (no picker), like the live
+   * map rescans; after a folder change the repositories may differ, so its Refresh button does it.
+   */
+  private invalidate(refresh: boolean): void {
+    this.outcomes = new OutcomeCache();
+    if (!refresh) {
+      this.changeCache.clear();
+      return;
+    }
+    const loaded = this.loaded;
+    if (!loaded || loaded.panel.isDisposed) return;
+    if (this.refreshTimer) clearTimeout(this.refreshTimer);
+    this.refreshTimer = setTimeout(() => {
+      this.refreshTimer = undefined;
+      void this.refresh(loaded);
+    }, this.deps.refreshDelayMs ?? REFRESH_DELAY_MS);
+  }
+
+  /** Re-reads a loaded timeline. Never asks which repository: one closed since is left alone (the timeline's Refresh button asks). */
+  private async refresh(loaded: { panel: MapPanel; repo: GitRepository }): Promise<void> {
+    const current = () => this.loaded === loaded && !loaded.panel.isDisposed && historyAvailable();
+    if (!current()) return;
+    // The Git extension hands out a new wrapper object per access: match by root.
+    const root = loaded.repo.rootUri.toString();
+    const repo = (await getGit().catch(() => undefined))?.repositories.find((r) => r.rootUri.toString() === root);
+    if (repo && current()) await this.run(loaded.panel, repo);
+  }
+
+  private async run(panel: MapPanel, repository?: GitRepository): Promise<void> {
     const runId = ++this.runId;
     this.cts?.cancel();
     const cts = new vscode.CancellationTokenSource();
@@ -162,11 +218,12 @@ export class SchemaHistory implements vscode.Disposable {
     };
     const started = Date.now();
     try {
-      const repo = await this.repository(await getGit());
+      const repo = repository ?? (await this.repository(await getGit()));
       if (!repo) {
         send({ kind: 'end', status: 'cancelled', walked: 0, found: 0, complete: false, message: 'No repository selected.' });
         return;
       }
+      this.loaded = { panel, repo };
       if (!repo.diffBetween) throw new Error("this version of VS Code's Git extension cannot compare commits");
       const head = repo.state?.HEAD?.commit ?? (await repo.log({ maxEntries: 1 }))[0]?.hash;
       if (!head) throw new Error('the repository has no commits yet');

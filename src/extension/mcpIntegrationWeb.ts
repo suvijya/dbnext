@@ -1,7 +1,7 @@
 /** Web build replacement for mcpIntegration.ts: the MCP server is a local Node.js process, which a browser cannot start. */
 import * as vscode from 'vscode';
 
-export function registerMcpIntegration(_context: vscode.ExtensionContext): vscode.Disposable[] {
+export function registerMcpIntegration(_context: vscode.ExtensionContext, _log?: { error(message: string, error?: unknown): void }): vscode.Disposable[] {
   return [
     vscode.commands.registerCommand('dbnext.copyMcpConfig', () => {
       void vscode.window.showInformationMessage(

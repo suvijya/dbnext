@@ -10,7 +10,7 @@ import { SchemaDoctor } from './diagnostics';
 import type { LintFinding } from '../core/lint';
 import { savePngFile, saveSvgFile, writeMarkdown } from './exporter';
 import { exportInteractiveHtml } from './htmlExporter';
-import { WORKING_TREE, pickComparison, scanAtRef } from './gitRef';
+import { WORKING_TREE, pickComparison, registerHostContext, scanAtRef } from './gitRef';
 import { SchemaHistory } from './history';
 import { Log } from './log';
 import { NotesStore } from './notesStore';
@@ -121,6 +121,7 @@ export class Controller implements MapHost, vscode.Disposable {
       }),
       vscode.workspace.onDidChangeConfiguration((e) => this.onConfigChange(e)),
       vscode.workspace.onDidChangeWorkspaceFolders(() => this.requestScan({ delay: 300, clearCache: true })),
+      registerHostContext(),
       ...this.registerCommands(),
       registerChatFeatures({ schema: () => this.model, status: () => this.status, notes: () => this.notes, resolveFile: (file) => this.resolveFile(file), extensionUri: context.extensionUri, error: (m, e) => this.log.error(m, e) }),
     );
@@ -261,7 +262,7 @@ export class Controller implements MapHost, vscode.Disposable {
       );
       if (!result) return;
       const diff = diffSchemas(result.base, result.head);
-      this.lastDiff = { diff, base: picked.base, head: picked.head, before: result.base, after: result.head, purpose: `Applies the schema changes from ${picked.base} to ${picked.head}.` };
+      this.setLastDiff({ diff, base: picked.base, head: picked.head, before: result.base, after: result.head, purpose: `Applies the schema changes from ${picked.base} to ${picked.head}.` });
       this.log.info(`Schema diff ${picked.base} -> ${picked.head}: ${diffSummaryText(diff)}.`);
       MapPanel.show(this).showDiff(diff, picked.base, picked.head);
     } catch (e) {
@@ -290,7 +291,7 @@ export class Controller implements MapHost, vscode.Disposable {
       const diff = diffSchemas(liveModel, model);
       const label = `live database ${conn.database}`;
       // Base = the database as it is, head = the code: the migration makes the database match the code.
-      this.lastDiff = { diff, base: label, head: 'code', before: liveModel, after: model, dialect: conn.engine, purpose: `Makes ${label} match the schema defined in the code.` };
+      this.setLastDiff({ diff, base: label, head: 'code', before: liveModel, after: model, dialect: conn.engine, purpose: `Makes ${label} match the schema defined in the code.` });
       this.log.info(`Schema diff ${label} -> code: ${diffSummaryText(diff)}.`);
       MapPanel.show(this).showDiff(diff, label, 'code');
     } catch (e) {
@@ -299,6 +300,12 @@ export class Controller implements MapHost, vscode.Disposable {
       this.log.error(`Live database comparison failed: ${message}`);
       void vscode.window.showErrorMessage(`DBNext: could not read the live database (${message}).`);
     }
+  }
+
+  /** Remembers the last comparison; `dbnext.hasSchemaDiff` shows the diff commands in the palette even where git is unavailable (after a live database comparison). */
+  private setLastDiff(last: DiffContext & { diff: SchemaDiff }): void {
+    this.lastDiff = last;
+    void vscode.commands.executeCommand('setContext', 'dbnext.hasSchemaDiff', true);
   }
 
   /** `DBNext: Forget Live Database Password`. */

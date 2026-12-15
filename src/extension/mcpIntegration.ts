@@ -2,14 +2,26 @@ import * as vscode from 'vscode';
 import { mcpClientConfig, type McpClientKind } from '../core/mcpConfig';
 
 /**
- * Desktop-only MCP integration (swapped for mcpIntegrationWeb.ts in the browser build): the
+ * Node-host-only MCP integration (swapped for mcpIntegrationWeb.ts in the browser build): the
  * `DBNext: Copy MCP Server Config` command, and on VS Code versions with the MCP API a server
- * definition provider, so the DBNext server shows up in VS Code's MCP server list for every
- * workspace folder without any configuration. The server is `dist/cli.js mcp <folder>`.
+ * definition provider that lists the DBNext server (`dist/cli.js mcp <folder>`) for every
+ * workspace folder. The provider is opt-in (`dbnext.mcp.registerInVSCode`): inside VS Code the
+ * language model tools (`dbnext_*`, see lmTools.ts) already serve agent mode, so listing the server
+ * as well would give agents two sets of the same tools.
  */
 
 /** Must match `contributes.mcpServerDefinitionProviders[].id` in package.json. */
 const PROVIDER_ID = 'dbnext.mcpServers';
+const REGISTER_SETTING = 'dbnext.mcp.registerInVSCode';
+
+function registerInVSCode(): boolean {
+  return vscode.workspace.getConfiguration('dbnext.mcp').get<boolean>('registerInVSCode') === true;
+}
+
+/** Where problems are reported: the DBNext output channel when the caller passes it. */
+export interface McpLog {
+  error(message: string, error?: unknown): void;
+}
 
 // Narrow local view of the MCP API (VS Code 1.101+). @types/vscode is pinned to 1.80 because
 // engines.vscode is ^1.80.0, so the API is feature-detected at runtime instead of typed.
@@ -39,7 +51,7 @@ function localFolders(): vscode.WorkspaceFolder[] {
   return (vscode.workspace.workspaceFolders ?? []).filter((f) => f.uri.scheme === 'file');
 }
 
-export function registerMcpIntegration(context: vscode.ExtensionContext): vscode.Disposable[] {
+export function registerMcpIntegration(context: vscode.ExtensionContext, log?: McpLog): vscode.Disposable[] {
   const disposables = [vscode.commands.registerCommand('dbnext.copyMcpConfig', () => copyMcpConfig(context))];
   const api = mcpApi();
   if (!api) return disposables;
@@ -47,9 +59,12 @@ export function registerMcpIntegration(context: vscode.ExtensionContext): vscode
   const version = String(context.extension.packageJSON?.version ?? '');
   const cli = cliPath(context);
   try {
+    // Always registered (VS Code waits for the provider it saw in package.json); it lists nothing
+    // until the setting is on, and toggling the setting tells VS Code to ask again.
     const registration = api.lm.registerMcpServerDefinitionProvider(PROVIDER_ID, {
       onDidChangeMcpServerDefinitions: changed.event,
       provideMcpServerDefinitions: () => {
+        if (!registerInVSCode()) return [];
         const folders = localFolders();
         // process.execPath is VS Code's own runtime; ELECTRON_RUN_AS_NODE makes it plain Node, so no Node install is needed.
         return folders.map(
@@ -57,10 +72,20 @@ export function registerMcpIntegration(context: vscode.ExtensionContext): vscode
         );
       },
     });
-    disposables.push(registration, changed, vscode.workspace.onDidChangeWorkspaceFolders(() => changed.fire()));
-  } catch {
+    disposables.push(
+      registration,
+      changed,
+      vscode.workspace.onDidChangeWorkspaceFolders(() => changed.fire()),
+      vscode.workspace.onDidChangeConfiguration((e) => {
+        if (e.affectsConfiguration(REGISTER_SETTING)) changed.fire();
+      }),
+    );
+  } catch (e) {
     // An MCP API shape this code does not know: the copy command still works.
     changed.dispose();
+    const message = 'Could not register the DBNext MCP server with VS Code ("DBNext: Copy MCP Server Config" still works)';
+    if (log) log.error(message, e);
+    else console.warn(`DBNext: ${message}:`, e);
   }
   return disposables;
 }
@@ -87,7 +112,11 @@ async function copyMcpConfig(context: vscode.ExtensionContext): Promise<void> {
     {
       label: 'VS Code (.vscode/mcp.json)',
       description: '"servers" block',
-      detail: builtIn ? 'Not needed in this VS Code: DBNext is already listed in its MCP servers (MCP: List Servers).' : undefined,
+      detail: !builtIn
+        ? undefined
+        : registerInVSCode()
+          ? 'Not needed in this VS Code: DBNext is already listed in its MCP servers (MCP: List Servers).'
+          : `Usually not needed: agent mode already has DBNext's schema tools. To list the server anyway, turn on "${REGISTER_SETTING}".`,
       client: 'vscode',
     },
   ];

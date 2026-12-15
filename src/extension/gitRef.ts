@@ -3,6 +3,7 @@ import type { EngineHint, FileResult, SchemaModel } from '../core/model';
 import { buildModel } from '../core/resolve';
 import { decodeText, globToRegExp, includePatterns, parseFile, type ParserRegistry } from '../core/scan';
 import type { DbNextConfig } from './config';
+import { nodeExtensionHost } from './hostEnv';
 import { excludeMatcher, type Scanner } from './scanner';
 
 /** The subset of the built-in `vscode.git` extension API (v1) used here. */
@@ -45,9 +46,32 @@ export interface GitApi {
 
 export const WORKING_TREE = 'Working tree';
 
-/** Resolves the git API. Fails with a readable message on the web host or when git is disabled. */
+/**
+ * Git features need a Node extension host and the built-in Git extension. That includes remote
+ * windows opened in a browser (Codespaces, tunnels, code-server), so this does not look at `env.uiKind`.
+ */
+export function gitAvailable(): boolean {
+  return nodeExtensionHost() && !!vscode.extensions.getExtension('vscode.git');
+}
+
+/**
+ * Context keys for the `when` clauses in package.json: `dbnext.nodeHost` (git, local processes and
+ * database drivers work here) and `dbnext.gitAvailable` (and the built-in Git extension is enabled).
+ */
+export function registerHostContext(): vscode.Disposable {
+  const update = () => {
+    void vscode.commands.executeCommand('setContext', 'dbnext.nodeHost', nodeExtensionHost());
+    void vscode.commands.executeCommand('setContext', 'dbnext.gitAvailable', gitAvailable());
+  };
+  update();
+  return vscode.extensions.onDidChange(update);
+}
+
+/** Resolves the git API. Fails with a readable message on the browser host, in Restricted Mode or when git is disabled. */
 export async function getGit(): Promise<GitApi> {
-  if (vscode.env.uiKind === vscode.UIKind.Web) throw new Error('comparing with a git ref needs the desktop version of VS Code.');
+  if (!nodeExtensionHost()) throw new Error('reading git needs desktop VS Code or a remote window; VS Code in the browser alone (vscode.dev, github.dev) cannot run git.');
+  // git runs repository hooks and config (core.fsmonitor…), so it is never started for an untrusted folder.
+  if (!vscode.workspace.isTrusted) throw new Error('git is only read in a trusted workspace.');
   const ext = vscode.extensions.getExtension<{ getAPI(version: 1): GitApi }>('vscode.git');
   if (!ext) throw new Error('the built-in Git extension is not available.');
   const exports = ext.isActive ? ext.exports : await ext.activate();

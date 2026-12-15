@@ -41,7 +41,7 @@ export type HistoryEndStatus = 'done' | 'cancelled' | 'error';
 
 /** Extension host → webview, carried by the `history` host message. */
 export type HistoryEvent =
-  /** Answer to a `probe`: whether git history can be read here (desktop, trusted workspace, Git enabled). */
+  /** Answer to a `probe`: whether git history can be read here (Node extension host, trusted workspace, Git enabled). */
   | { kind: 'availability'; available: boolean }
   /** Opens the timeline (e.g. from the `Show Schema History` command); data follows. */
   | { kind: 'open' }
