@@ -92,6 +92,14 @@
           {
             "name": "find",
             "description": "Find tables and columns by name (no AI needed)"
+          },
+          {
+            "name": "impact",
+            "description": "What deleting a row of a table cascades to, blocks or sets to NULL (no AI needed)"
+          },
+          {
+            "name": "lint",
+            "description": "Schema Doctor findings for the whole schema or one table, with links to the sources (no AI needed)"
           }
         ]
       }
@@ -187,6 +195,81 @@
             }
           },
           "required": ["table"]
+        }
+      },
+      {
+        "name": "dbnext_findJoinPath",
+        "displayName": "DBNext Find Join Path",
+        "toolReferenceName": "dbnextJoinPath",
+        "canBeReferencedInPrompt": true,
+        "icon": "$(git-compare)",
+        "tags": ["database", "schema", "sql", "dbnext"],
+        "userDescription": "How to join two or more tables, with a ready SQL query, in the database schema DBNext found.",
+        "modelDescription": "Plans the joins between two or more tables of the user's database schema (as extracted by DBNext, no live connection): the cheapest chain of relations (declared foreign keys preferred over ORM associations, then relations inferred from naming), up to two alternative routes for two tables, the tree connecting three or more, each join with its exact columns, and a ready SELECT statement in the project's SQL dialect (or 'dialect'). Use it before writing any query that combines tables, especially when they are not directly related, instead of guessing intermediate tables or join columns.",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "tables": {
+              "type": "array",
+              "items": { "type": "string" },
+              "minItems": 2,
+              "description": "Two or more table, collection or ORM model names, e.g. [\"customers\", \"products\"]."
+            },
+            "dialect": {
+              "type": "string",
+              "enum": ["postgresql", "mysql", "sqlite", "sqlserver"],
+              "description": "SQL dialect of the generated query (default: the database the tables live in)."
+            },
+            "includeInferred": {
+              "type": "boolean",
+              "description": "Use relations inferred from naming conventions (default true)."
+            }
+          },
+          "required": ["tables"]
+        }
+      },
+      {
+        "name": "dbnext_deleteImpact",
+        "displayName": "DBNext Delete Impact",
+        "toolReferenceName": "dbnextImpact",
+        "canBeReferencedInPrompt": true,
+        "icon": "$(warning)",
+        "tags": ["database", "schema", "sql", "dbnext"],
+        "userDescription": "What deleting a row of a table does to the tables that reference it, in the database schema DBNext found.",
+        "modelDescription": "Returns the blast radius of deleting a row of a table in the user's database schema (as extracted by DBNext): every table that references it directly or through other tables, layer by layer, with the effect on each (rows deleted by ON DELETE CASCADE, delete blocked by RESTRICT / NO ACTION, column set to NULL or default, or no ON DELETE declared) and the foreign keys involved. Use it before writing a DELETE, a data cleanup or retention job, or a migration that drops or changes a referenced table or its foreign keys.",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "table": {
+              "type": "string",
+              "description": "Table whose rows would be deleted (table, collection or ORM model name)."
+            }
+          },
+          "required": ["table"]
+        }
+      },
+      {
+        "name": "dbnext_lintSchema",
+        "displayName": "DBNext Schema Doctor",
+        "toolReferenceName": "dbnextLint",
+        "canBeReferencedInPrompt": true,
+        "icon": "$(checklist)",
+        "tags": ["database", "schema", "sql", "dbnext"],
+        "userDescription": "Design problems in the database schema DBNext found (Schema Doctor), for the whole schema or one table.",
+        "modelDescription": "Returns the design problems DBNext's Schema Doctor finds in the user's database schema, most severe first: tables without a primary key, foreign keys whose type differs from the referenced key or that have no index, SET NULL on NOT NULL columns, join tables that allow duplicates, duplicate indexes, money stored as floating point, reserved words as names, invalid enum defaults and more. Each finding has a severity, rule id, message, suggested fix and file:line. Use it when reviewing or changing a schema or migration, or when the user asks what is wrong with their data model.",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "table": {
+              "type": "string",
+              "description": "Optional table: only findings about it and the relations it takes part in."
+            },
+            "minSeverity": {
+              "type": "string",
+              "enum": ["error", "warning", "info"],
+              "description": "Lowest severity to report (default info: everything)."
+            }
+          }
         }
       }
     ],

@@ -1,113 +1,11 @@
 import { describe, expect, it } from 'vitest';
-import {
-  MAX_JOIN_HOPS,
-  SCHEMA_TOOL_NAMES,
-  describeEntity,
-  findEntity,
-  joinPath,
-  joinPathSql,
-  runSchemaTool,
-  schemaOverview,
-  searchSchema,
-  suggestEntities,
-  toolInvocationMessage,
-} from '../../src/core/aiTools';
+import { SCHEMA_TOOL_NAMES, describeEntity, runSchemaTool, schemaOverview, toolInvocationMessage } from '../../src/core/aiTools';
 import type { Entity, SchemaModel } from '../../src/core/model';
 import { column } from '../../src/core/parser';
+import { findEntity } from '../../src/core/schemaQuery';
 import { modelOf, shopModel } from './aiFixtures';
 
 const shop = shopModel();
-
-const PRISMA = `
-model User {
-  id    Int    @id @default(autoincrement())
-  email String @unique
-  posts Post[]
-  @@map("app_users")
-}
-model Post {
-  id       Int    @id
-  title    String
-  author   User   @relation(fields: [authorId], references: [id])
-  authorId Int
-  tags     Tag[]
-}
-model Tag {
-  id    Int    @id
-  name  String
-  posts Post[]
-}
-`;
-const blog = modelOf({ 'prisma/schema.prisma': PRISMA });
-
-describe('findEntity', () => {
-  it('finds by id, name, qualified name and ORM model name, case-insensitively', () => {
-    expect(findEntity(shop, 'orders')?.id).toBe('orders');
-    expect(findEntity(shop, 'ORDERS')?.id).toBe('orders');
-    expect(findEntity(blog, 'User')?.id).toBe('app_users');
-    expect(findEntity(blog, 'app_users')?.id).toBe('app_users');
-    const billing = modelOf({ 'schema.sql': 'CREATE TABLE billing.invoices (id int PRIMARY KEY);' });
-    expect(findEntity(billing, 'billing.invoices')?.id).toBe('billing.invoices');
-    expect(findEntity(billing, 'invoices')?.id).toBe('billing.invoices');
-  });
-
-  it('accepts singular, plural and case variants', () => {
-    expect(findEntity(shop, 'Order')?.id).toBe('orders');
-    expect(findEntity(shop, 'OrderItem')?.id).toBe('order_items');
-    expect(findEntity(shop, 'orderItems')?.id).toBe('order_items');
-    expect(findEntity(shop, 'order item')?.id).toBe('order_items');
-    expect(findEntity(blog, 'users')?.id).toBe('app_users');
-    expect(findEntity(blog, 'posts')?.id).toBe('post');
-  });
-
-  it('ignores quotes and "table" words', () => {
-    expect(findEntity(shop, 'the customers table')?.id).toBe('customers');
-    expect(findEntity(shop, '`customers`')?.id).toBe('customers');
-    expect(findEntity(shop, '"Customers"')?.id).toBe('customers');
-  });
-
-  it('returns undefined for unknown or empty names', () => {
-    expect(findEntity(shop, 'invoices')).toBeUndefined();
-    expect(findEntity(shop, '   ')).toBeUndefined();
-  });
-
-  it('prefers a defined table over an external placeholder and the default schema', () => {
-    const e = (id: string, extra: Partial<Entity> = {}): Entity => ({
-      id, name: 'users', kind: 'table', modelNames: [], columns: [], indexes: [], sources: ['sql'], files: [], ...extra,
-    });
-    const m = { entities: [e('auth.users', { schema: 'auth', external: true }), e('crm.users', { schema: 'crm' }), e('users')] };
-    expect(findEntity(m, 'users')?.id).toBe('users');
-    expect(findEntity({ entities: m.entities.slice(0, 2) }, 'users')?.id).toBe('crm.users');
-  });
-});
-
-describe('searchSchema', () => {
-  it('ranks exact table names, then columns, prefixes and substrings', () => {
-    const hits = searchSchema(shop, 'orders');
-    expect(hits[0]).toMatchObject({ kind: 'table', entityId: 'orders', label: 'orders' });
-    expect(hits[0].source).toEqual({ file: 'db/schema.sql', line: 9 });
-    const email = searchSchema(shop, 'email');
-    expect(email[0]).toMatchObject({ kind: 'column', label: 'customers.email', detail: 'varchar(255) NOT NULL UNIQUE' });
-    const id = searchSchema(shop, 'customer');
-    expect(id.map((h) => h.label).slice(0, 2)).toEqual(['customers', 'orders.customer_id']);
-    expect(id[1].detail).toBe('integer NOT NULL FK -> customers.id');
-  });
-
-  it('matches multi-word queries and comments', () => {
-    expect(searchSchema(shop, 'order items')[0].label).toBe('order_items');
-    expect(searchSchema(shop, 'buy things').map((h) => h.label)).toEqual(['customers']);
-  });
-
-  it('limits the result and ignores empty queries', () => {
-    expect(searchSchema(shop, 'id', 3)).toHaveLength(3);
-    expect(searchSchema(shop, '  ')).toEqual([]);
-  });
-
-  it('suggests close names', () => {
-    expect(suggestEntities(shop, 'customer_profiles').map((e) => e.id)).toContain('customers');
-    expect(suggestEntities(shop, 'zzz')).toEqual([]);
-  });
-});
 
 describe('describeEntity', () => {
   it('lists columns, relations as join conditions, location and provenance', () => {
@@ -132,38 +30,6 @@ describe('describeEntity', () => {
   });
 });
 
-describe('joinPath', () => {
-  it('finds the shortest chain of joins and renders it as SQL', () => {
-    const path = joinPath(shop, 'customers', 'tags')!;
-    expect(path.map((s) => s.to)).toEqual(['orders', 'order_items', 'products', 'product_tags', 'tags']);
-    expect(joinPathSql(shop, 'customers', path)).toBe(
-      [
-        'FROM customers',
-        'JOIN orders ON orders.customer_id = customers.id',
-        'JOIN order_items ON order_items.order_id = orders.id',
-        'JOIN products ON order_items.product_id = products.id',
-        'JOIN product_tags ON product_tags.product_id = products.id',
-        'JOIN tags ON product_tags.tag_id = tags.id',
-      ].join('\n'),
-    );
-  });
-
-  it('respects the hop limit and returns undefined when unconnected', () => {
-    expect(joinPath(shop, 'customers', 'tags', 4)).toBeUndefined();
-    expect(joinPath(shop, 'customers', 'audit_log')).toBeUndefined();
-    expect(joinPath(shop, 'orders', 'orders')).toEqual([]);
-    expect(MAX_JOIN_HOPS).toBeGreaterThanOrEqual(5);
-  });
-
-  it('uses a many-to-many relation only when its join table is not in the model', () => {
-    const path = joinPath(blog, 'app_users', 'tag')!;
-    expect(path.map((s) => s.to)).toEqual(['post', 'tag']);
-    const sql = joinPathSql(blog, 'app_users', path);
-    expect(sql).toContain('JOIN Post ON Post.authorId = app_users.id');
-    expect(sql).toContain('-- Post <-> Tag is many-to-many via _PostToTag that is not in the scanned schema');
-  });
-});
-
 describe('schemaOverview', () => {
   it('lists engines, sources, entities with their relations, and enums', () => {
     const text = schemaOverview(shop);
@@ -184,7 +50,7 @@ describe('schemaOverview', () => {
     const text = schemaOverview(big, 2_000);
     expect(text.length).toBeLessThanOrEqual(2_000);
     expect(text).toMatch(/… and \d+ more \(search them with dbnext_searchSchema\)\./);
-    expect(text.endsWith('Use dbnext_describeTable for exact columns and dbnext_findRelations for join conditions.')).toBe(true);
+    expect(text.endsWith('Use dbnext_describeTable for exact columns and dbnext_findJoinPath or dbnext_findRelations for join conditions.')).toBe(true);
   });
 });
 
@@ -234,10 +100,54 @@ describe('runSchemaTool', () => {
     expect(rels).toContain('order_items.order_id = orders.id');
     expect(runSchemaTool('dbnext_findRelations', shop, { table: 'audit_log' })).toBe('audit_log has no known relations.');
     const path = runSchemaTool('dbnext_findRelations', shop, { table: 'Customer', to: 'Product' });
-    expect(path).toContain('customers joins products in 3 steps:');
-    expect(path).toContain('JOIN products ON order_items.product_id = products.id');
+    expect(path).toContain('customers -> products: 3 joins, cheapest first');
+    expect(path).toContain('order_items.product_id -> products.id (foreign key)');
+    expect(path).toContain('JOIN products ON products.id = order_items.product_id');
+    expect(runSchemaTool('dbnext_findRelations', shop, { table: 'orders', to: 'orders' })).toBe('orders and orders are the same table.');
     expect(runSchemaTool('dbnext_findRelations', shop, { table: 'customers', to: 'audit_log' })).toMatch(/Do not invent a join/);
     expect(runSchemaTool('dbnext_findRelations', shop, { table: 'nope' })).toMatch(/No table, collection or model named "nope"/);
+  });
+
+  it('describes every table an ambiguous name matches, and searches enums', () => {
+    const m = modelOf({ 'schema.sql': 'CREATE TABLE crm.users (id int PRIMARY KEY);\nCREATE TABLE hr.users (id int PRIMARY KEY);' });
+    const text = runSchemaTool('dbnext_describeTable', m, { table: 'users' });
+    expect(text).toContain('"users" matches 2 entities; all are described.');
+    expect(text).toContain('TABLE crm.users');
+    expect(text).toContain('TABLE hr.users');
+    expect(runSchemaTool('dbnext_findRelations', m, { table: 'users' })).toBe('"users" is ambiguous: crm.users, hr.users. Use the qualified name.');
+    expect(runSchemaTool('dbnext_searchSchema', shop, { query: 'order_status' })).toContain('- order_status: enum (pending, paid, shipped, cancelled)');
+  });
+
+  it('plans joins with a ready query in the project dialect', () => {
+    const text = runSchemaTool('dbnext_findJoinPath', shop, { tables: ['Customer', 'tags'] });
+    expect(text).toContain('customers -> tags: 5 joins');
+    expect(text).toContain('customers - orders - order_items - products - product_tags - tags');
+    expect(text).toContain('SQL (PostgreSQL):');
+    expect(text).toContain('JOIN tags AS');
+    expect(runSchemaTool('dbnext_findJoinPath', shop, { from: 'customers', to: 'products', dialect: 'mssql' })).toContain('SELECT TOP (100)');
+    expect(runSchemaTool('dbnext_findJoinPath', shop, { tables: 'customers, products, tags' })).toContain('Joining customers, products, tags:');
+    expect(runSchemaTool('dbnext_findJoinPath', shop, { tables: ['customers', 'audit_log'] })).toMatch(/Do not invent a join/);
+    expect(runSchemaTool('dbnext_findJoinPath', shop, { tables: ['customers'] })).toMatch(/^Pass two or more tables/);
+    expect(runSchemaTool('dbnext_findJoinPath', shop, { tables: ['customers', 'Customer'] })).toMatch(/are the same table/);
+    expect(runSchemaTool('dbnext_findJoinPath', shop, { tables: ['customers', 'nope'] })).toMatch(/No table, collection or model named "nope"/);
+    expect(runSchemaTool('dbnext_findJoinPath', shop, { tables: ['customers', 'orders'], dialect: 'cobol' })).toMatch(/^Unknown SQL dialect "cobol"/);
+  });
+
+  it('reports what deleting a row affects', () => {
+    const text = runSchemaTool('dbnext_deleteImpact', shop, { table: 'customers' });
+    expect(text).toContain('Deleting a row in customers');
+    expect(text).toContain('orders: Deleted (cascade) via orders.customer_id -> customers.id ON DELETE CASCADE');
+    expect(runSchemaTool('dbnext_deleteImpact', shop, {})).toMatch(/^Pass the table whose rows would be deleted/);
+    expect(runSchemaTool('dbnext_deleteImpact', shop, { table: 'nope' })).toMatch(/No table, collection or model named "nope"/);
+  });
+
+  it('lists Schema Doctor findings with the configured rule levels', () => {
+    const m = modelOf({ 'db/schema.sql': 'CREATE TABLE logs (message text);\nCREATE TABLE users (id int PRIMARY KEY);' });
+    expect(runSchemaTool('dbnext_lintSchema', m, {})).toContain('warning no-primary-key: Table logs has no primary key. · db/schema.sql:1');
+    expect(runSchemaTool('dbnext_lintSchema', m, { table: 'users' })).toBe('Schema Doctor for users: no problems.');
+    expect(runSchemaTool('dbnext_lintSchema', m, { minSeverity: 'error' })).toBe('Schema Doctor: no problems.');
+    expect(runSchemaTool('dbnext_lintSchema', m, {}, { lintRules: { 'no-primary-key': 'off' } })).not.toContain('no-primary-key');
+    expect(runSchemaTool('dbnext_lintSchema', m, { minSeverity: 'fatal' })).toMatch(/must be error, warning or info/);
   });
 
   it('flags inferred relations in join paths', () => {
@@ -256,5 +166,8 @@ describe('runSchemaTool', () => {
     expect(toolInvocationMessage('dbnext_describeTable', { tables: ['a', 'b'] })).toBe('Describing a, b');
     expect(toolInvocationMessage('dbnext_findRelations', { table: 'a', to: 'b' })).toBe('Finding how a joins b');
     expect(toolInvocationMessage('dbnext_searchSchema', { query: 'mail' })).toBe('Searching the database schema for "mail"');
+    expect(toolInvocationMessage('dbnext_findJoinPath', { tables: ['a', 'b'] })).toBe('Finding how to join a, b');
+    expect(toolInvocationMessage('dbnext_deleteImpact', { table: 'a' })).toBe('Checking what deleting a row of a affects');
+    expect(toolInvocationMessage('dbnext_lintSchema', {})).toBe('Checking the schema for design problems');
   });
 });

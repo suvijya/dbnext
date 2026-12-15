@@ -4,8 +4,10 @@
  *
  *  - free-form questions and `/sql` are answered by the chat model the user selected
  *    (`request.model`), grounded in a compact schema context (see core/aiContext.ts);
+ *    `/sql` also gets the exact join chains between the tables of the request (joinPath.ts);
  *  - `/explain <table>` shows where and how the table was found, then asks the model to explain it;
- *  - `/diagram` and `/find` are answered locally, without any model call.
+ *  - `/diagram`, `/find`, `/impact <table>` (what deleting a row affects) and `/lint [table]`
+ *    (Schema Doctor findings) are answered locally, without any model call.
  *
  * DBNext never sends anything over the network itself: the only model calls go through VS Code's
  * language model API, initiated by the user's chat request. Only `import type` from 'vscode':
@@ -13,14 +15,18 @@
  */
 
 import type * as vscode from 'vscode';
-import { buildSchemaContext, centralEntities, neighbourMap, selectEntities, sqlDialect } from '../core/aiContext';
+import { buildSchemaContext, centralEntities, joinPathsContext, neighbourMap, selectEntities, sqlDialect } from '../core/aiContext';
 import { contextBudget, contextPrompt, recentHistory, systemPrompt, type HistoryTurn, type PromptMode } from '../core/aiPrompts';
-import { entityFacts, findEntity, searchSchema, suggestEntities } from '../core/aiTools';
+import { entityFacts } from '../core/aiTools';
 import { toMermaid } from '../core/export';
 import { entityKindLabel, provenanceSummary, qualifiedName, summaryText } from '../core/format';
+import { IMPACT_EFFECT_LABELS, impactOf } from '../core/joinPath';
+import type { RuleId, RuleLevel } from '../core/lint';
+import { lintSummary } from '../core/lintReport';
 import type { Entity, SchemaModel, SourceRef } from '../core/model';
 import type { Notes } from '../core/notes';
 import type { MapStatus } from '../core/protocol';
+import { columnBrief, entityName, findEntity, impactEdgeText, lintFindings, relationById, searchSchema, suggestEntities, type SchemaMatch } from '../core/schemaQuery';
 import {
   languageModelErrorCode,
   type ChatContextLike,
@@ -39,6 +45,10 @@ export const PARTICIPANT_ID = 'dbnext.chat';
 /** Largest diagram `/diagram` draws (bigger ones are unreadable in a chat reply). */
 export const MAX_DIAGRAM_TABLES = 25;
 
+/** Dependent tables `/impact` lists and findings `/lint` lists before "… more". */
+export const MAX_IMPACT_TABLES = 40;
+export const MAX_LINT_FINDINGS = 30;
+
 /** What the handler needs from the extension. */
 export interface ChatEnv {
   schema(): SchemaModel | undefined;
@@ -48,6 +58,8 @@ export interface ChatEnv {
   location(ref: SourceRef): vscode.Location | undefined;
   userMessage(text: string): LanguageModelChatMessageLike;
   assistantMessage(text: string): LanguageModelChatMessageLike;
+  /** Schema Doctor rule levels (`dbnext.lint.rules`) for `/lint`; the defaults when absent. */
+  lintRules?(): Partial<Record<RuleId, RuleLevel>> | undefined;
 }
 
 /** Stored in `ChatResult.metadata`, read back by {@link chatFollowups}. */
@@ -84,8 +96,15 @@ function showInMap(entityId: string): vscode.Command {
 }
 
 function nameOf(model: SchemaModel, id: string): string {
-  const e = model.entities.find((x) => x.id === id);
-  return e ? qualifiedName(e) : id;
+  return entityName(model, id);
+}
+
+/** ` · file:line` link to a source location, when the file is in the workspace. */
+function sourceLink(env: ChatEnv, stream: ChatResponseStreamLike, ref: SourceRef | undefined): void {
+  const loc = ref ? env.location(ref) : undefined;
+  if (!ref || !loc) return;
+  stream.markdown(' · ');
+  stream.anchor(loc, `${ref.file}:${ref.line + 1}`);
 }
 
 /** The most connected entities that are defined in the workspace (no external placeholders). */
@@ -117,6 +136,10 @@ export async function handleChatRequest(
       return find(env, model, request.prompt.trim(), stream);
     case 'diagram':
       return diagram(env, model, request.prompt.trim(), stream);
+    case 'impact':
+      return impact(env, model, request.prompt.trim(), stream);
+    case 'lint':
+      return lint(env, model, request.prompt.trim(), stream);
     case 'explain':
       return explain(env, model, request, context, stream, token);
     case 'sql':
@@ -150,24 +173,31 @@ function find(env: ChatEnv, model: SchemaModel, query: string, stream: ChatRespo
     stream.markdown('Type what to look for after `/find`, for example `/find email` or `/find order`.');
     return result('find', []);
   }
-  const hits = searchSchema(model, query, 30);
+  const hits = searchSchema(model, query, { notes: env.notes() }).slice(0, 30);
   if (!hits.length) {
     stream.markdown(`No table or column matches ${code(query)}. The schema DBNext found has ${summaryText(model)}.`);
     return result('find', []);
   }
   stream.markdown(`**${hits.length} ${hits.length === 1 ? 'match' : 'matches'} for ${code(query)}**\n\n`);
   for (const h of hits) {
-    stream.markdown(`- ${code(h.label)} ${h.kind === 'table' ? plain(h.detail) : code(h.detail)}`);
-    const loc = h.source ? env.location(h.source) : undefined;
-    if (h.source && loc) {
-      stream.markdown(' · ');
-      stream.anchor(loc, `${h.source.file}:${h.source.line + 1}`);
-    }
+    stream.markdown(`- ${findLine(h, model)}`);
+    sourceLink(env, stream, h.ref);
     stream.markdown('\n');
   }
-  const ids = [...new Set(hits.map((h) => h.entityId))];
-  stream.button(showInMap(ids[0]));
+  const ids = [...new Set(hits.flatMap((h) => (h.entity ? [h.entity.id] : [])))];
+  if (ids[0]) stream.button(showInMap(ids[0]));
   return result('find', ids.slice(0, 10));
+}
+
+/** `` `customers.email` `varchar(255) NOT NULL UNIQUE` ``, `` `customers` table, 4 columns ``, `` `order_status` enum: … ``. */
+function findLine(h: SchemaMatch, model: SchemaModel): string {
+  if (h.column) return `${code(`${h.table}.${h.name}`)} ${code(columnBrief(model, h.column))}`;
+  if (h.entity) {
+    const e = h.entity;
+    return `${code(h.name)} ${plain(`${entityKindLabel(e)}, ${e.columns.length} ${e.columns.length === 1 ? 'column' : 'columns'}${e.modelNames.length ? `, model ${e.modelNames.join(', ')}` : ''}`)}`;
+  }
+  if (h.kind === 'enum value') return `${code(h.table ?? '')} enum value ${code(h.name)}`;
+  return `${code(h.name)} enum: ${(h.enumDef?.values ?? []).slice(0, 12).map(code).join(', ')}${(h.enumDef?.values.length ?? 0) > 12 ? ', …' : ''}`;
 }
 
 // ── /diagram ──
@@ -316,6 +346,81 @@ async function explain(
   return result('explain', [e.id]);
 }
 
+// ── /impact ──
+
+/** The table a command names; otherwise streams why there is none (with suggestions) and returns the result to end with. */
+function commandTable(model: SchemaModel, prompt: string, command: string, example: string, stream: ChatResponseStreamLike): Entity | ChatResultLike {
+  const e = tableInPrompt(model, prompt);
+  if (e) return e;
+  if (!prompt) {
+    const top = topDefined(model, 5);
+    stream.markdown(`Name a table after \`/${command}\`, for example \`/${command} ${nameOf(model, top[0] ?? example)}\`.`);
+    return result(command, top);
+  }
+  const s = suggestEntities(model, prompt);
+  stream.markdown(
+    `DBNext found no table, collection or model named ${code(prompt)}.` + (s.length ? ` Did you mean ${s.map((x) => code(qualifiedName(x))).join(', ')}?` : ' Try `/find` to search by column name.'),
+  );
+  return result(command, s.map((x) => x.id));
+}
+
+/** What deleting a row of a table does to the tables referencing it (cascades, blocks, SET NULL), layer by layer. Local. */
+function impact(env: ChatEnv, model: SchemaModel, prompt: string, stream: ChatResponseStreamLike): ChatResultLike {
+  const e = commandTable(model, prompt, 'impact', 'customers', stream);
+  if (!('id' in e)) return e;
+  const name = qualifiedName(e);
+  const imp = impactOf(model, e.id);
+  stream.markdown(`### Deleting a row of ${code(name)}\n\n${plain(imp.summary)}\n\n`);
+  let shown = 0;
+  imp.layers.forEach((layer, i) => {
+    if (shown >= MAX_IMPACT_TABLES) return;
+    stream.markdown(`**${i ? `${i + 1} references away` : `Referencing ${code(name)} directly`}**\n\n`);
+    for (const n of layer) {
+      if (shown++ >= MAX_IMPACT_TABLES) break;
+      stream.markdown(`- ${code(nameOf(model, n.id))}: ${IMPACT_EFFECT_LABELS[n.effect]}`);
+      for (const via of n.via) {
+        stream.markdown(` via ${code(impactEdgeText(model, via))}`);
+        sourceLink(env, stream, relationById(model, via.relationId)?.source);
+      }
+      stream.markdown('\n');
+    }
+    stream.markdown('\n');
+  });
+  if (imp.nodes.length > MAX_IMPACT_TABLES) stream.markdown(`_… and ${imp.nodes.length - MAX_IMPACT_TABLES} more dependent tables; the DB Map's impact view shows them all._\n\n`);
+  for (const self of imp.selfReferences) stream.markdown(`- Self reference: ${code(impactEdgeText(model, self))}\n`);
+  for (const note of imp.notes) stream.markdown(`_${plain(note)}_\n\n`);
+  stream.button(showInMap(e.id));
+  return result('impact', [e.id, ...imp.nodes.slice(0, 9).map((n) => n.id)]);
+}
+
+// ── /lint ──
+
+/** Schema Doctor findings for the whole schema or one table, most severe first, with links to their sources. Local. */
+function lint(env: ChatEnv, model: SchemaModel, prompt: string, stream: ChatResponseStreamLike): ChatResultLike {
+  let e: Entity | undefined;
+  if (prompt) {
+    const found = commandTable(model, prompt, 'lint', 'customers', stream);
+    if (!('id' in found)) return found;
+    e = found;
+  }
+  const findings = lintFindings(model, { entityId: e?.id, rules: env.lintRules?.() });
+  stream.markdown(`**Schema Doctor${e ? ` · ${code(qualifiedName(e))}` : ''}: ${lintSummary(findings)}.**\n\n`);
+  for (const f of findings.slice(0, MAX_LINT_FINDINGS)) {
+    stream.markdown(`- **${f.severity}** ${code(f.rule)} ${plain(f.message)}`);
+    sourceLink(env, stream, f.ref);
+    if (f.hint) stream.markdown(`\n  _Fix:_ ${plain(f.hint)}`);
+    stream.markdown('\n');
+  }
+  if (findings.length > MAX_LINT_FINDINGS) {
+    stream.markdown(`\n_… and ${findings.length - MAX_LINT_FINDINGS} more._\n`);
+    stream.button({ command: 'dbnext.showSchemaProblems', title: 'Show All Schema Problems' });
+  }
+  const ids = [...new Set(findings.flatMap((f) => (f.entityId ? [f.entityId] : [])))];
+  if (e && !ids.includes(e.id)) ids.unshift(e.id);
+  if (ids[0]) stream.button(showInMap(ids[0]));
+  return result('lint', ids.slice(0, 10));
+}
+
 // ── free-form questions and /sql ──
 
 async function ask(
@@ -338,7 +443,12 @@ async function ask(
   const lm = request.model;
   const notes = env.notes();
   stream.progress('Selecting the relevant tables…');
-  const ctx = buildSchemaContext(model, prompt, { budget: contextBudget(lm?.maxInputTokens), notes, locations: mode !== 'sql' });
+  // For SQL, the exact join chains between the requested tables come first: the tables on them are
+  // put into the context and the chains are appended after the relations.
+  const joins = mode === 'sql' ? joinPathsContext(model, prompt, notes) : undefined;
+  const budget = contextBudget(lm?.maxInputTokens) - (joins?.text ? joins.text.length + 1 : 0);
+  const ctx = buildSchemaContext(model, prompt, { budget, notes, locations: mode !== 'sql', focus: joins?.tables });
+  const contextText = joins?.text && ctx.text ? `${ctx.text}\n${joins.text}` : ctx.text;
 
   if (!lm) {
     noModel(stream);
@@ -370,7 +480,7 @@ async function ask(
   const messages = [
     env.userMessage(systemPrompt(mode, dialect)),
     ...historyMessages(env, context),
-    env.userMessage(contextPrompt(ctx.text, prompt, note)),
+    env.userMessage(contextPrompt(contextText, prompt, note)),
   ];
   const error = await streamModel(lm, messages, stream, token);
   if (error) return result(mode, ctx.matched, error);
@@ -384,7 +494,7 @@ function overview(model: SchemaModel, stream: ChatResponseStreamLike): ChatResul
   stream.markdown(
     `DBNext found ${summaryText(model)} in this workspace.${engines}\n\n` +
       `The most connected tables are ${top.map((id) => code(nameOf(model, id))).join(', ')}.\n\n` +
-      'Ask a question about them, or use `/sql`, `/explain <table>`, `/diagram <tables or topic>` or `/find <text>`.',
+      'Ask a question about them, or use `/sql`, `/explain <table>`, `/diagram <tables or topic>`, `/find <text>`, `/impact <table>` or `/lint [table]`.',
   );
   return result('ask', top);
 }
@@ -492,6 +602,16 @@ export function chatFollowups(r: ChatResultLike, model: SchemaModel | undefined)
       ];
     case 'explain-suggest':
       return names.slice(0, 3).map((n) => ({ prompt: n, command: 'explain', label: `Explain ${n}` }));
+    case 'impact':
+      return [
+        { prompt: first, command: 'diagram', label: `Diagram ${first} and its related tables` },
+        { prompt: first, command: 'lint', label: `Check ${first} for schema problems` },
+      ];
+    case 'lint':
+      return [
+        { prompt: first, command: 'explain', label: `Explain ${first}` },
+        { prompt: first, command: 'impact', label: `What deleting a row of ${first} affects` },
+      ];
     case 'ask':
     case 'sql':
       return [

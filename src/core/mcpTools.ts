@@ -7,15 +7,47 @@
  * Agents pay per token, so every result carries a terse plain-text rendering in `content` that is
  * complete enough to act on, and the full data in `structuredContent` (described by `outputSchema`).
  * Line numbers in results are 1-based (the model stores 0-based lines).
+ *
+ * The data comes from the schema query layer (schemaQuery.ts), which the VS Code language model
+ * tools and `@dbnext` share: this module only validates arguments and renders.
  */
 
 import { diffSchemas, diffSummaryText } from './diff';
 import { toMermaid } from './export';
 import { toDbml } from './exportDiagrams';
-import { columnType, isUncertain, modelCounts, provenanceSummary, qualifiedName, relationsByEntity, summaryText, type EntityRelations } from './format';
-import { ENGINES, SOURCE_KINDS, SOURCE_LABELS, type Cardinality, type Column, type Entity, type EnumDef, type Provenance, type Relation, type RelationKind, type SchemaModel, type SourceKind, type SourceRef } from './model';
-import { naturalCompare, singularize, words } from './naming';
-import { columnNote, tableNote, type Notes } from './notes';
+import { columnType, isUncertain, modelCounts, provenanceSummary, qualifiedName, summaryText } from './format';
+import { DELETE_ACTION_LABELS, SQL_DIALECTS, describeStep, impactOf, joinKinds, toSelectSql, type ImpactEdge, type ImpactEffect, type JoinStep, type SqlDialect } from './joinPath';
+import { RULES, isRuleId, type RuleId, type RuleLevel } from './lint';
+import { lintCounts } from './lintReport';
+import { ENGINES, SOURCE_LABELS, type Cardinality, type Entity, type Provenance, type Relation, type RelationKind, type SchemaModel, type SourceKind, type SourceRef } from './model';
+import { naturalCompare } from './naming';
+import type { Notes } from './notes';
+import {
+  DEFAULT_MAX_JOINS,
+  columnBrief,
+  dialectOf,
+  entityName,
+  impactText,
+  joinClause,
+  joinPlanText,
+  lintFindings,
+  lintText,
+  listTables as listEntities,
+  lookupEntity,
+  overviewOf,
+  parseDialect,
+  planJoins,
+  relationById,
+  relationCount,
+  relationsAround,
+  searchSchema,
+  sourceKindOf,
+  suggestEntities,
+  tableDetails,
+  type ColumnDetails,
+  type Join,
+  type SearchKind,
+} from './schemaQuery';
 
 // ─────────────────────────────────────────────────────────────────────────────────────────────
 // Public types
@@ -48,6 +80,8 @@ export interface McpToolContext {
   notes?: Notes;
   /** Scans the project again and returns the new model. Absent when the host cannot rescan. */
   rescan?: () => SchemaModel | Promise<SchemaModel>;
+  /** Schema Doctor rule levels configured for the project (`dbnext.lint.rules`). */
+  lintRules?: Partial<Record<RuleId, RuleLevel>>;
 }
 
 export interface McpResource {
@@ -129,6 +163,41 @@ const TABLE_ROW_SCHEMA = obj(
   },
   ['id', 'name', 'kind', 'columns', 'relations', 'sources'],
 );
+const KIND_CHOICE = choice(['foreign-key', 'orm', 'inferred'], '`inferred` = guessed from naming conventions, not declared.');
+const JOIN_STEP_SCHEMA = obj(
+  {
+    from: str('Table already in the query.'),
+    to: str('Table this join adds.'),
+    join: choice(['JOIN', 'LEFT JOIN'], 'LEFT JOIN where a nullable foreign key is followed (and below it).'),
+    on: str('The reference used, foreign key holder first: `orders.user_id -> users.id`.'),
+    fromColumns: arr(str(), 'Columns of `from`, pairwise equal to `toColumns`.'),
+    toColumns: arr(str()),
+    kind: KIND_CHOICE,
+    cardinality: choice(['many-to-one', 'one-to-one', 'many-to-many']),
+    optional: bool('The foreign key is nullable.'),
+    joinTable: str('Many-to-many join table that is not in the model, joined through.'),
+    guessed: bool('Some column names were guessed from naming conventions.'),
+  },
+  ['from', 'to', 'join', 'on', 'fromColumns', 'toColumns', 'kind', 'cardinality', 'optional'],
+);
+const DELETE_ACTIONS = ['CASCADE', 'SET NULL', 'SET DEFAULT', 'RESTRICT', 'NO ACTION', 'not declared'];
+const IMPACT_EDGE_SCHEMA = obj(
+  {
+    from: str('Table holding the foreign key.'),
+    fromColumns: arr(str()),
+    to: str('Referenced table.'),
+    toColumns: arr(str()),
+    onDelete: choice(DELETE_ACTIONS),
+    declared: str('ON DELETE as written in the source.'),
+    kind: KIND_CHOICE,
+    manyToMany: bool('Link row of a many-to-many relation (held by its join table).'),
+    file: str(),
+    line: int(),
+  },
+  ['from', 'fromColumns', 'to', 'toColumns', 'onDelete', 'kind'],
+);
+const EFFECTS: readonly ImpactEffect[] = ['cascade', 'blocked', 'set null', 'set default', 'unknown', 'indirect'];
+const SEVERITIES = ['error', 'warning', 'info'] as const;
 
 // ─────────────────────────────────────────────────────────────────────────────────────────────
 // Tool definitions
@@ -272,7 +341,7 @@ export const MCP_TOOLS: readonly McpTool[] = [
     name: 'get_relations',
     title: 'Relations and join paths',
     description:
-      'Without `to`: the relations around a table up to `depth` hops (default 1, max 4). With `to`: the shortest ways two tables connect (up to `depth` hops, default 6), each with a ready-to-use SQL JOIN chain. Inferred relations (guessed from naming) are included and labelled unless include_inferred is false.',
+      'Without `to`: the relations around a table up to `depth` hops (default 1, max 4). With `to`: the cheapest ways two tables connect (up to `depth` joins, default 6; declared foreign keys preferred), each with a ready-to-use SQL FROM/JOIN chain, the same paths as find_join_path. Inferred relations (guessed from naming) are included and labelled unless include_inferred is false.',
     inputSchema: obj(
       {
         table: TABLE_ARG,
@@ -296,6 +365,116 @@ export const MCP_TOOLS: readonly McpTool[] = [
         paths: arr(obj({ tables: arr(str()), steps: arr(RELATION_SCHEMA), join: str() }, ['tables', 'steps'])),
       },
       ['mode', 'table'],
+    ),
+    annotations: READ_ONLY,
+  },
+  {
+    name: 'find_join_path',
+    title: 'How to join tables',
+    description:
+      "How to join two or more tables in SQL: the cheapest chain of relations (declared foreign keys preferred over ORM associations, then relations inferred from naming), up to `alternatives` other ways for two tables (e.g. billing vs shipping address), the tree connecting three or more, and a ready SELECT with the exact join columns in the project's SQL dialect (or `dialect`). The same answer as the DB Map's path mode. Call it before writing a query that combines tables instead of guessing join columns.",
+    inputSchema: obj(
+      {
+        tables: { ...arr(str(), 'Two or more tables (names, qualified names, ids or model names), e.g. ["users", "products"].'), minItems: 2, maxItems: 10 },
+        dialect: choice(
+          SQL_DIALECTS.map((d) => d.id),
+          'SQL dialect of the generated query (default: the database the tables live in).',
+        ),
+        alternatives: int('Two tables: how many ways to list, the best included (default 3, max 5).', { minimum: 1, maximum: 5 }),
+        include_inferred: bool('Use relations guessed from naming conventions (default true).'),
+      },
+      ['tables'],
+    ),
+    outputSchema: obj(
+      {
+        tables: arr(str()),
+        dialect: str(),
+        connected: bool(),
+        paths: arr(
+          obj(
+            {
+              tables: arr(str(), 'Tables in join order: the first goes in FROM.'),
+              joins: int(),
+              weight: int('Join cost: 2 per foreign key, 3 per ORM association, 5 per inferred relation.'),
+              inferred: int('Joins over relations inferred from naming.'),
+              guessed: bool(),
+              steps: arr(JOIN_STEP_SCHEMA),
+              join: str('FROM / JOIN clauses.'),
+            },
+            ['tables', 'joins', 'steps', 'join'],
+          ),
+          'Two tables: best first, then the alternatives. Three or more: the connecting tree.',
+        ),
+        sql: str('SELECT statement for the first path (or the tree).'),
+        unreachable: arr(str(), 'Requested tables no relation connects to the others.'),
+      },
+      ['tables', 'dialect', 'connected', 'paths', 'unreachable'],
+    ),
+    annotations: READ_ONLY,
+  },
+  {
+    name: 'delete_impact',
+    title: 'Delete impact',
+    description:
+      'What deleting a row of a table does to the rest of the schema: every table that references it directly or transitively, layer by layer, with the effect on each (rows deleted by CASCADE, delete blocked by RESTRICT / NO ACTION, SET NULL, SET DEFAULT, or no ON DELETE declared) and the foreign keys it goes through. Call it before writing a DELETE, a cleanup job, or a migration that drops or changes a referenced table.',
+    inputSchema: obj(
+      {
+        table: TABLE_ARG,
+        max_tables: int('Most dependent tables to list (default 100, max 500).', { minimum: 1, maximum: 500 }),
+      },
+      ['table'],
+    ),
+    outputSchema: obj(
+      {
+        table: str(),
+        summary: str(),
+        counts: obj(Object.fromEntries(EFFECTS.map((e) => [e, int()])), [...EFFECTS]),
+        total: int('Dependent tables.'),
+        layers: arr(
+          obj(
+            {
+              distance: int('References between this layer and the deleted table (1 = references it directly).'),
+              tables: arr(obj({ name: str(), effect: choice(EFFECTS), via: arr(IMPACT_EDGE_SCHEMA) }, ['name', 'effect', 'via'])),
+            },
+            ['distance', 'tables'],
+          ),
+        ),
+        selfReferences: arr(IMPACT_EDGE_SCHEMA),
+        notes: arr(str()),
+        truncated: bool(),
+      },
+      ['table', 'summary', 'counts', 'total', 'layers', 'notes', 'truncated'],
+    ),
+    annotations: READ_ONLY,
+  },
+  {
+    name: 'lint_schema',
+    title: 'Schema Doctor findings',
+    description:
+      "Design problems in the project's schema found by DBNext's Schema Doctor: tables without a primary key, foreign keys whose type differs from the referenced key or that have no index, SET NULL on NOT NULL columns, join tables allowing duplicates, duplicate indexes, money stored as floats, reserved words as names, invalid enum defaults and more. Each finding has a severity, rule id, message, fix and file:line. Filter by table, minimum severity or rules. Use it when reviewing a schema or before changing a table.",
+    inputSchema: obj({
+      table: str('Only findings about this table and the relations it takes part in.'),
+      min_severity: choice(SEVERITIES, 'Lowest severity to report (default info: everything).'),
+      rules: arr(
+        choice(RULES.map((r) => r.id)),
+        'Only these rules (rules that are off by default are turned on).',
+      ),
+      limit: int('Most findings to list (default 50, max 500).', { minimum: 1, maximum: 500 }),
+    }),
+    outputSchema: obj(
+      {
+        table: str(),
+        total: int(),
+        counts: obj({ error: int(), warning: int(), info: int() }, ['error', 'warning', 'info']),
+        findings: arr(
+          obj(
+            { rule: str(), severity: choice(SEVERITIES), message: str(), table: str(), column: str(), hint: str(), file: str(), line: int() },
+            ['rule', 'severity', 'message'],
+          ),
+        ),
+        truncated: bool(),
+      },
+      ['total', 'counts', 'findings', 'truncated'],
     ),
     annotations: READ_ONLY,
   },
@@ -340,175 +519,26 @@ export function mcpInstructions(workspace: string): string {
   return [
     `DBNext maps the databases of the project "${workspace}" from its source code (SQL DDL, migrations and ORM models in 33 technologies such as Prisma, Django, Rails, SQLAlchemy, TypeORM, JPA, EF Core); it never connects to a database.`,
     'Use it before writing SQL, migrations or ORM code to get the real table and column names, types, keys, enum values and how tables join, instead of guessing or grepping.',
-    'Start with schema_overview; find names with search_schema (snake/camel/plural tolerant); read a table with describe_table; get join paths with get_relations (table + to); draw a subset with get_diagram.',
+    'Start with schema_overview; find names with search_schema (snake/camel/plural tolerant); read a table with describe_table; see its neighbours with get_relations; draw a subset with get_diagram.',
+    "Before writing a query that combines tables, call find_join_path (join chain, alternatives and a ready SELECT in the project's dialect). Before deleting rows or changing a referenced table, call delete_impact (cascades, blocking references, SET NULL). lint_schema lists design problems (Schema Doctor).",
     'Relations of kind "inferred" are guesses from naming conventions, not declared constraints. Locations are file:line relative to the project root.',
     'The map updates when schema files change; call rescan right after editing them if results look stale.',
   ].join('\n');
 }
 
 // ─────────────────────────────────────────────────────────────────────────────────────────────
-// Model index (built once per model)
+// Resolving tables
 // ─────────────────────────────────────────────────────────────────────────────────────────────
 
-interface ModelIndex {
-  byId: Map<string, Entity>;
-  rels: Map<string, EntityRelations>;
-  enums: Map<string, EnumDef>;
-  /** Undirected adjacency: entity id -> relations touching it. */
-  adjacency: Map<string, Relation[]>;
-  keyCache: Map<string, NameKey>;
-}
-
-interface NameKey {
-  key: string;
-  words: string[];
-}
-
-const indexes = new WeakMap<SchemaModel, ModelIndex>();
-
-function indexOf(model: SchemaModel): ModelIndex {
-  let idx = indexes.get(model);
-  if (idx) return idx;
-  const adjacency = new Map<string, Relation[]>();
-  const link = (id: string, r: Relation) => {
-    const list = adjacency.get(id);
-    if (list) list.push(r);
-    else adjacency.set(id, [r]);
-  };
-  for (const r of model.relations) {
-    link(r.from, r);
-    if (r.to !== r.from) link(r.to, r);
-  }
-  idx = {
-    byId: new Map(model.entities.map((e) => [e.id, e])),
-    rels: relationsByEntity(model.relations),
-    enums: new Map(model.enums.map((e) => [e.id, e])),
-    adjacency,
-    keyCache: new Map(),
-  };
-  indexes.set(model, idx);
-  return idx;
-}
-
-function nameOf(idx: ModelIndex, id: string): string {
-  const e = idx.byId.get(id);
-  return e ? qualifiedName(e) : id;
-}
-
-function degree(idx: ModelIndex, id: string): number {
-  return idx.adjacency.get(id)?.length ?? 0;
-}
-
-// ─────────────────────────────────────────────────────────────────────────────────────────────
-// Fuzzy name matching
-// ─────────────────────────────────────────────────────────────────────────────────────────────
-
-function nameKeyOf(text: string, cache?: Map<string, NameKey>): NameKey {
-  const hit = cache?.get(text);
-  if (hit) return hit;
-  const ws = words(text).map((w) => singularize(w.toLowerCase()));
-  const value = { key: ws.length ? ws.join('') : text.toLowerCase(), words: ws };
-  cache?.set(text, value);
-  return value;
-}
-
-/**
- * Comparison key that ignores case, separators and plurals:
- * `OrderItems`, `order_items`, `order-item` and `orderItem` all give `orderitem`.
- */
-export function nameKey(text: string): string {
-  return nameKeyOf(text).key;
-}
-
-/** Levenshtein distance, or `max + 1` as soon as it is certain to exceed `max`. */
-function editDistance(a: string, b: string, max: number): number {
-  if (Math.abs(a.length - b.length) > max) return max + 1;
-  let prev = Array.from({ length: b.length + 1 }, (_, i) => i);
-  for (let i = 1; i <= a.length; i++) {
-    const cur = [i];
-    let rowMin = i;
-    for (let j = 1; j <= b.length; j++) {
-      const v = Math.min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
-      cur.push(v);
-      if (v < rowMin) rowMin = v;
-    }
-    if (rowMin > max) return max + 1;
-    prev = cur;
-  }
-  return prev[b.length];
-}
-
-/**
- * How well `candidate` matches `query`, 0 (no match) to 100 (identical). Exact text beats
- * case / separator / plural variants, which beat prefixes, substrings, all-words and typo matches.
- */
-export function matchScore(query: string, candidate: string, cache?: Map<string, NameKey>): number {
-  const q = query.trim().toLowerCase();
-  if (!q || !candidate) return 0;
-  if (q === candidate.toLowerCase()) return 100;
-  const qn = nameKeyOf(query, cache);
-  const cn = nameKeyOf(candidate, cache);
-  if (!qn.key || !cn.key) return 0;
-  if (qn.key === cn.key) return 95;
-  if (cn.key.startsWith(qn.key)) return Math.max(60, 85 - (cn.key.length - qn.key.length));
-  if (cn.key.includes(qn.key)) return Math.max(50, 75 - (cn.key.length - qn.key.length));
-  const hit = qn.words.filter((w) => cn.words.some((x) => x === w || (w.length >= 3 && x.startsWith(w))));
-  if (qn.words.length > 1 && hit.length === qn.words.length) return 65;
-  if (qn.key.length >= 4) {
-    const max = qn.key.length >= 8 ? 2 : 1;
-    const d = editDistance(qn.key, cn.key, max);
-    if (d <= max) return 60 - 5 * d;
-  }
-  // Some words match: weighted by how much of the query they cover, so a shared `id` alone stays below the cut-off.
-  const covered = hit.reduce((n, w) => n + w.length, 0);
-  return covered ? Math.round(20 + (25 * covered) / qn.key.length) : 0;
-}
-
-type Lookup = { entity: Entity; candidates?: undefined } | { entity?: undefined; candidates: Entity[] };
-
-/** Prefers defined entities over external placeholders when a name is shared. */
-function pick(list: Entity[]): Lookup {
-  const defined = list.filter((e) => !e.external);
-  const pool = defined.length ? defined : list;
-  return pool.length === 1 ? { entity: pool[0] } : { candidates: pool };
-}
-
-/** Resolves a table reference given by an agent: id, qualified name, name, model name, then name variants. */
-export function findEntity(model: SchemaModel, query: string): Lookup {
-  const q = query.trim().replace(/^["'`[]+|["'`\]]+$/g, '');
-  if (!q) return { candidates: [] };
-  const lower = q.toLowerCase();
-  const idx = indexOf(model);
-  const byId = idx.byId.get(lower) ?? idx.byId.get(q);
-  if (byId) return { entity: byId };
-  const tiers: ((e: Entity) => boolean)[] = [
-    (e) => qualifiedName(e).toLowerCase() === lower,
-    (e) => e.name.toLowerCase() === lower,
-    (e) => e.modelNames.some((m) => m.toLowerCase() === lower || m.toLowerCase().endsWith(`.${lower}`) || m.toLowerCase().endsWith(`\\${lower}`)),
-  ];
-  const key = nameKeyOf(q, idx.keyCache).key;
-  tiers.push((e) => nameKeyOf(e.name, idx.keyCache).key === key || e.modelNames.some((m) => nameKeyOf(m, idx.keyCache).key === key));
-  for (const test of tiers) {
-    const found = model.entities.filter(test);
-    if (found.length) return pick(found);
-  }
-  return { candidates: [] };
-}
-
+/** The entity an agent names, or a ToolError listing the candidates / close names it can retry with. */
 function requireEntity(model: SchemaModel, query: string): Entity {
-  const found = findEntity(model, query);
+  const found = lookupEntity(model, query);
   if (found.entity) return found.entity;
   if (found.candidates.length > 1) {
     const list = found.candidates.map((e) => `${qualifiedName(e)} (id ${e.id}${e.kind !== 'table' ? `, ${e.kind}` : ''})`).join(', ');
     throw new ToolError(`"${query}" is ambiguous: ${list}. Pass the id.`);
   }
-  const idx = indexOf(model);
-  const suggestions = model.entities
-    .map((e) => ({ e, score: Math.max(matchScore(query, e.name, idx.keyCache), ...e.modelNames.map((m) => matchScore(query, m, idx.keyCache))) }))
-    .filter((s) => s.score >= 30)
-    .sort((a, b) => b.score - a.score || naturalCompare(a.e.name, b.e.name))
-    .slice(0, 5)
-    .map((s) => qualifiedName(s.e));
+  const suggestions = suggestEntities(model, query).map((e) => qualifiedName(e));
   const hint = suggestions.length ? ` Did you mean: ${suggestions.join(', ')}?` : '';
   throw new ToolError(`No table, view or collection named "${query}" (${model.entities.length} known).${hint} Use search_schema or list_tables to find names.`);
 }
@@ -613,25 +643,25 @@ function relationFlags(r: Relation): string {
   return parts.join(' ');
 }
 
-function throughName(idx: ModelIndex, r: Relation): string | undefined {
-  return r.through ? nameOf(idx, r.through) : r.throughName;
+function throughName(model: SchemaModel, r: Relation): string | undefined {
+  return r.through ? entityName(model, r.through) : r.throughName;
 }
 
 /** `posts.author_id -> users.id  n:1 FK ON DELETE CASCADE` / `posts <-> tags via posts_tags  n:m ORM`. */
-function relationText(idx: ModelIndex, r: Relation): string {
+function relationText(model: SchemaModel, r: Relation): string {
   if (r.cardinality === 'many-to-many') {
-    const via = throughName(idx, r);
-    return `${nameOf(idx, r.from)} <-> ${nameOf(idx, r.to)}${via ? ` via ${via}` : ''}  ${relationFlags(r)}`;
+    const via = throughName(model, r);
+    return `${entityName(model, r.from)} <-> ${entityName(model, r.to)}${via ? ` via ${via}` : ''}  ${relationFlags(r)}`;
   }
-  return `${nameOf(idx, r.from)}.${cols(r.fromColumns)} -> ${nameOf(idx, r.to)}.${cols(r.toColumns)}  ${relationFlags(r)}`;
+  return `${entityName(model, r.from)}.${cols(r.fromColumns)} -> ${entityName(model, r.to)}.${cols(r.toColumns)}  ${relationFlags(r)}`;
 }
 
-function relationOut(idx: ModelIndex, r: Relation): Record<string, unknown> {
-  const via = throughName(idx, r);
+function relationOut(model: SchemaModel, r: Relation): Record<string, unknown> {
+  const via = throughName(model, r);
   return {
-    from: nameOf(idx, r.from),
+    from: entityName(model, r.from),
     fromColumns: r.fromColumns,
-    to: nameOf(idx, r.to),
+    to: entityName(model, r.to),
     toColumns: r.toColumns,
     cardinality: r.cardinality,
     kind: r.kind,
@@ -671,24 +701,11 @@ function counts(model: SchemaModel) {
 const TOP = 10;
 
 function schemaOverview(model: SchemaModel): McpToolResult {
-  const idx = indexOf(model);
   const c = counts(model);
-  const defined = model.entities.filter((e) => !e.external);
-  const largest = [...defined]
-    .sort((a, b) => b.columns.length - a.columns.length || naturalCompare(qualifiedName(a), qualifiedName(b)))
-    .slice(0, TOP)
-    .map((e) => ({ name: qualifiedName(e), columns: e.columns.length }));
-  const mostConnected = defined
-    .map((e) => ({ name: qualifiedName(e), relations: degree(idx, e.id) }))
-    .filter((x) => x.relations > 0)
-    .sort((a, b) => b.relations - a.relations || naturalCompare(a.name, b.name))
-    .slice(0, TOP);
-  const schemaCounts = new Map<string, number>();
-  for (const e of defined) if (e.schema) schemaCounts.set(e.schema, (schemaCounts.get(e.schema) ?? 0) + 1);
-  const unqualified = defined.filter((e) => !e.schema).length;
-  const schemas = schemaCounts.size ? [...(unqualified ? [{ name: '(default)', tables: unqualified }] : []), ...[...schemaCounts].map(([name, tables]) => ({ name, tables }))] : [];
-  const relationKinds = { 'foreign-key': 0, orm: 0, inferred: 0 };
-  for (const r of model.relations) relationKinds[r.kind]++;
+  const o = overviewOf(model, TOP);
+  const largest = o.largest.map((x) => ({ name: qualifiedName(x.entity), columns: x.columns }));
+  const mostConnected = o.mostConnected.map((x) => ({ name: qualifiedName(x.entity), relations: x.relations }));
+  const { schemas, relationKinds } = o;
   const engines = model.engines.map((e) => ({ id: e.id, label: e.label, category: e.category, ...(e.evidence[0] ? { evidence: `${e.evidence[0].file}:${e.evidence[0].line + 1} ${e.evidence[0].detail}` } : {}) }));
   const warnings = model.warnings.slice(0, 20).map((w) => ({ ...(w.file ? { file: w.file } : {}), ...(w.line !== undefined ? { line: w.line + 1 } : {}), message: clip(w.message, 300) }));
   const s = model.stats;
@@ -731,32 +748,13 @@ function schemaOverview(model: SchemaModel): McpToolResult {
 // list_tables
 // ─────────────────────────────────────────────────────────────────────────────────────────────
 
-function sourceKindOf(value: string, model: SchemaModel): SourceKind {
-  const v = value.toLowerCase();
-  const kind = SOURCE_KINDS.find((k) => k === v || SOURCE_LABELS[k].toLowerCase() === v);
-  if (kind) return kind;
-  const present = model.sources.map((s) => s.kind).join(', ');
-  throw new ToolError(`Unknown source "${value}". Sources in this project: ${present || 'none'}.`);
-}
-
-function textFilter(filter: string, idx: ModelIndex): (e: Entity) => boolean {
-  if (filter.includes('*')) {
-    const re = new RegExp(`^${filter.split('*').map((p) => p.replace(/[.+?^${}()|[\]\\]/g, '\\$&')).join('.*')}$`, 'i');
-    return (e) => re.test(e.name) || re.test(qualifiedName(e)) || e.modelNames.some((m) => re.test(m));
-  }
-  const lower = filter.toLowerCase();
-  const key = nameKeyOf(filter, idx.keyCache).key;
-  const has = (name: string) => name.toLowerCase().includes(lower) || (!!key && nameKeyOf(name, idx.keyCache).key.includes(key));
-  return (e) => has(qualifiedName(e)) || e.modelNames.some(has);
-}
-
-function tableRow(idx: ModelIndex, e: Entity): Record<string, unknown> {
+function tableRow(model: SchemaModel, e: Entity): Record<string, unknown> {
   return {
     id: e.id,
     name: qualifiedName(e),
     kind: e.kind,
     columns: e.columns.length,
-    relations: degree(idx, e.id),
+    relations: relationCount(model, e.id),
     sources: sourcesOf(e.sources),
     ...(e.modelNames.length ? { models: e.modelNames } : {}),
     ...(e.external ? { external: true } : {}),
@@ -765,37 +763,29 @@ function tableRow(idx: ModelIndex, e: Entity): Record<string, unknown> {
   };
 }
 
-/** Schema names the model omits (`Entity.schema` is only set for non-default schemas). */
-const DEFAULT_SCHEMAS = new Set(['public', 'dbo', 'main', '(default)']);
-
 function listTables(model: SchemaModel, args: Args): McpToolResult {
-  const idx = indexOf(model);
   const filter = optString(args, 'filter');
   const schema = optString(args, 'schema')?.toLowerCase();
   const sourceArg = optString(args, 'source');
-  const source = sourceArg ? sourceKindOf(sourceArg, model) : undefined;
+  const source = sourceArg ? sourceKindOf(sourceArg) : undefined;
+  if (sourceArg && !source) {
+    const present = model.sources.map((s) => s.kind).join(', ');
+    throw new ToolError(`Unknown source "${sourceArg}". Sources in this project: ${present || 'none'}.`);
+  }
   const kind = optString(args, 'kind') ? optEnum(args, 'kind', ['table', 'view', 'collection', 'external'] as const, 'table') : undefined;
   const offset = optInt(args, 'offset', 0, 0, Number.MAX_SAFE_INTEGER);
   const limit = optInt(args, 'limit', 100, 1, 500);
-  const matchesText = filter ? textFilter(filter, idx) : () => true;
-  const all = model.entities
-    .filter((e) => {
-      if (schema !== undefined && (e.schema ?? '').toLowerCase() !== schema && !(DEFAULT_SCHEMAS.has(schema) && !e.schema)) return false;
-      if (source && !e.sources.includes(source)) return false;
-      if (kind === 'external' ? !e.external : kind && (e.kind !== kind || e.external)) return false;
-      return matchesText(e);
-    })
-    .sort((a, b) => naturalCompare(qualifiedName(a), qualifiedName(b)));
+  const all = listEntities(model, { text: filter, schema, source, kind });
   const page = all.slice(offset, offset + limit);
   const next = offset + page.length < all.length ? offset + page.length : undefined;
   const criteria = [filter && `filter "${filter}"`, schema && `schema ${schema}`, source && `source ${SOURCE_LABELS[source]}`, kind && `kind ${kind}`].filter(Boolean).join(', ');
   const lines = [`${page.length ? `${offset + 1}-${offset + page.length}` : '0'} of ${all.length}${criteria ? ` (${criteria})` : ''}${next !== undefined ? `; more with offset=${next}` : ''}`];
   for (const e of page) {
     const where = at(e.source);
-    lines.push(`${qualifiedName(e)}${entityTag(e)} · ${e.columns.length} cols · ${degree(idx, e.id)} rels · ${sourcesOf(e.sources).join('+') || '-'}${where ? ` · ${where}` : ''}`);
+    lines.push(`${qualifiedName(e)}${entityTag(e)} · ${e.columns.length} cols · ${relationCount(model, e.id)} rels · ${sourcesOf(e.sources).join('+') || '-'}${where ? ` · ${where}` : ''}`);
   }
   if (!all.length && model.entities.length) lines.push('No match. Try search_schema for fuzzy matching.');
-  return text(lines.join('\n'), { total: all.length, offset, ...(next !== undefined ? { nextOffset: next } : {}), tables: page.map((e) => tableRow(idx, e)) });
+  return text(lines.join('\n'), { total: all.length, offset, ...(next !== undefined ? { nextOffset: next } : {}), tables: page.map((e) => tableRow(model, e)) });
 }
 
 // ─────────────────────────────────────────────────────────────────────────────────────────────
@@ -804,32 +794,28 @@ function listTables(model: SchemaModel, args: Args): McpToolResult {
 
 const MAX_ENUM_VALUES = 30;
 
-function enumOf(idx: ModelIndex, c: Column): EnumDef | undefined {
-  return c.enumRef ? idx.enums.get(c.enumRef) : undefined;
-}
-
-function columnText(idx: ModelIndex, e: Entity, c: Column, notes: Notes | undefined): string {
+function columnText(model: SchemaModel, d: ColumnDetails): string {
+  const c = d.column;
   const parts = [c.name, columnType(c) || '?'];
   if (c.primaryKey) parts.push('PK');
   else if (!c.nullable) parts.push('NOT NULL');
   if (c.unique && !c.primaryKey) parts.push('UNIQUE');
   if (c.generated) parts.push('AUTO');
   if (c.default !== undefined && c.default !== '') parts.push(`DEFAULT ${clip(c.default, 80)}`);
-  if (c.references) parts.push(`-> ${nameOf(idx, c.references.entity)}.${c.references.column ?? '?'}${c.references.inferred ? ' (inferred)' : ''}`);
-  const en = enumOf(idx, c);
+  if (c.references) parts.push(`-> ${entityName(model, c.references.entity)}.${c.references.column ?? '?'}${c.references.inferred ? ' (inferred)' : ''}`);
+  const en = d.enumDef;
   if (en) {
     const shown = en.values.slice(0, MAX_ENUM_VALUES).join('|');
     parts.push(`enum ${en.name}(${shown}${en.values.length > MAX_ENUM_VALUES ? `|…+${en.values.length - MAX_ENUM_VALUES}` : ''})`);
   }
   if (c.provenance && isUncertain(c.provenance)) parts.push(`[${provenanceSummary(c.provenance)}]`);
-  const note = columnNote(notes, e.id, c.name);
-  const remarks = [c.comment && clip(c.comment), note && `note: ${clip(note)}`].filter(Boolean);
+  const remarks = [c.comment && clip(c.comment), d.note && `note: ${clip(d.note)}`].filter(Boolean);
   return `  ${parts.join(' ')}${remarks.length ? ` -- ${remarks.join('; ')}` : ''}`;
 }
 
-function columnOut(idx: ModelIndex, e: Entity, c: Column, notes: Notes | undefined): Record<string, unknown> {
-  const en = enumOf(idx, c);
-  const note = columnNote(notes, e.id, c.name);
+function columnOut(model: SchemaModel, d: ColumnDetails): Record<string, unknown> {
+  const c = d.column;
+  const en = d.enumDef;
   return {
     name: c.name,
     type: columnType(c),
@@ -840,10 +826,10 @@ function columnOut(idx: ModelIndex, e: Entity, c: Column, notes: Notes | undefin
     ...(c.default !== undefined ? { default: c.default } : {}),
     ...(c.isArray ? { isArray: true } : {}),
     ...(c.comment ? { comment: c.comment } : {}),
-    ...(note ? { note } : {}),
+    ...(d.note ? { note: d.note } : {}),
     ...(en ? { enum: { name: en.name, values: en.values } } : {}),
     ...(c.references
-      ? { references: { table: nameOf(idx, c.references.entity), ...(c.references.column ? { column: c.references.column } : {}), ...(c.references.inferred ? { inferred: true } : {}) } }
+      ? { references: { table: entityName(model, c.references.entity), ...(c.references.column ? { column: c.references.column } : {}), ...(c.references.inferred ? { inferred: true } : {}) } }
       : {}),
     ...(c.provenance ? { provenance: provenanceOut(c.provenance) } : {}),
     ...(c.source ? { line: c.source.line + 1 } : {}),
@@ -852,8 +838,7 @@ function columnOut(idx: ModelIndex, e: Entity, c: Column, notes: Notes | undefin
 
 /** Compact text description of one entity (also served as the `dbnext://tables/{name}` resource). */
 export function describeEntityText(model: SchemaModel, e: Entity, notes?: Notes): string {
-  const idx = indexOf(model);
-  const rel = idx.rels.get(e.id) ?? { outgoing: [], incoming: [] };
+  const d = tableDetails(model, e, notes);
   const head = [`${qualifiedName(e)}${entityTag(e) || ` [${e.kind}]`}`];
   if (e.modelNames.length) head.push(`model ${e.modelNames.join(', ')}`);
   if (e.sources.length) head.push(sourcesOf(e.sources).join('+'));
@@ -866,26 +851,25 @@ export function describeEntityText(model: SchemaModel, e: Entity, notes?: Notes)
     lines.push(`Derived: ${provenanceSummary(p)}${isUncertain(p) && p.notes.length ? ` - ${clip(p.notes.join(' '))}` : ''}`);
   }
   if (e.comment) lines.push(`Comment: ${clip(e.comment, 400)}`);
-  const note = tableNote(notes, e.id);
-  if (note) lines.push(`Note: ${clip(note, 600)}`);
+  if (d.note) lines.push(`Note: ${clip(d.note, 600)}`);
   lines.push(`Columns (${e.columns.length}):`);
-  for (const c of e.columns) lines.push(columnText(idx, e, c, notes));
+  for (const c of d.columns) lines.push(columnText(model, c));
   if (e.indexes.length) lines.push(`Indexes: ${e.indexes.map((i) => `${i.unique ? 'UNIQUE ' : ''}${i.name ?? ''}(${i.columns.join(',')})`).join('; ')}`);
-  const out = rel.outgoing.filter((r) => r.cardinality !== 'many-to-many');
-  const many = rel.outgoing.filter((r) => r.cardinality === 'many-to-many');
+  const out = d.outgoing.filter((r) => r.cardinality !== 'many-to-many');
+  const many = d.outgoing.filter((r) => r.cardinality === 'many-to-many');
   if (out.length) {
     lines.push('References:');
-    for (const r of out) lines.push(`  ${cols(r.fromColumns)} -> ${nameOf(idx, r.to)}.${cols(r.toColumns)}  ${relationFlags(r)}`);
+    for (const r of out) lines.push(`  ${cols(r.fromColumns)} -> ${entityName(model, r.to)}.${cols(r.toColumns)}  ${relationFlags(r)}`);
   }
-  if (rel.incoming.length) {
+  if (d.incoming.length) {
     lines.push('Referenced by:');
-    for (const r of rel.incoming) lines.push(`  ${nameOf(idx, r.from)}.${cols(r.fromColumns)} -> ${cols(r.toColumns)}  ${relationFlags(r)}`);
+    for (const r of d.incoming) lines.push(`  ${entityName(model, r.from)}.${cols(r.fromColumns)} -> ${cols(r.toColumns)}  ${relationFlags(r)}`);
   }
   if (many.length) {
     lines.push('Many-to-many:');
     for (const r of many) {
-      const via = throughName(idx, r);
-      lines.push(`  <-> ${nameOf(idx, r.from === e.id ? r.to : r.from)}${via ? ` via ${via}` : ''}  ${relationFlags(r)}`);
+      const via = throughName(model, r);
+      lines.push(`  <-> ${entityName(model, r.from === e.id ? r.to : r.from)}${via ? ` via ${via}` : ''}  ${relationFlags(r)}`);
     }
   }
   if (e.files.length > 1) lines.push(`Files: ${e.files.join(', ')}`);
@@ -895,9 +879,7 @@ export function describeEntityText(model: SchemaModel, e: Entity, notes?: Notes)
 function describeTable(ctx: McpToolContext, args: Args): McpToolResult {
   const model = ctx.model;
   const e = requireEntity(model, reqString(args, 'table'));
-  const idx = indexOf(model);
-  const rel = idx.rels.get(e.id) ?? { outgoing: [], incoming: [] };
-  const note = tableNote(ctx.notes, e.id);
+  const d = tableDetails(model, e, ctx.notes);
   return text(describeEntityText(model, e, ctx.notes), {
     id: e.id,
     name: e.name,
@@ -908,16 +890,16 @@ function describeTable(ctx: McpToolContext, args: Args): McpToolResult {
     ...(e.engine ? { engine: e.engine } : {}),
     ...(e.group ? { group: e.group } : {}),
     ...(e.comment ? { comment: e.comment } : {}),
-    ...(note ? { note } : {}),
+    ...(d.note ? { note: d.note } : {}),
     ...(e.external ? { external: true } : {}),
     ...(e.joinTable ? { joinTable: true } : {}),
     ...loc(e.source),
     files: e.files,
     ...(e.provenance ? { provenance: provenanceOut(e.provenance) } : {}),
-    columns: e.columns.map((c) => columnOut(idx, e, c, ctx.notes)),
+    columns: d.columns.map((c) => columnOut(model, c)),
     indexes: e.indexes.map((i) => ({ ...(i.name ? { name: i.name } : {}), columns: i.columns, unique: i.unique })),
-    relationsOut: rel.outgoing.map((r) => relationOut(idx, r)),
-    relationsIn: rel.incoming.map((r) => relationOut(idx, r)),
+    relationsOut: d.outgoing.map((r) => relationOut(model, r)),
+    relationsIn: d.incoming.map((r) => relationOut(model, r)),
   });
 }
 
@@ -925,69 +907,26 @@ function describeTable(ctx: McpToolContext, args: Args): McpToolResult {
 // search_schema
 // ─────────────────────────────────────────────────────────────────────────────────────────────
 
-interface SearchMatch {
-  kind: 'table' | 'view' | 'collection' | 'column' | 'enum' | 'enum value';
-  name: string;
-  table?: string;
-  detail?: string;
-  score: number;
-  ref?: SourceRef;
-}
+const SEARCH_KIND_ARGS: readonly SearchKind[] = ['table', 'column', 'enum'];
 
-const KIND_ORDER: Readonly<Record<SearchMatch['kind'], number>> = { table: 0, view: 0, collection: 0, enum: 1, column: 2, 'enum value': 3 };
-const MIN_SCORE = 30;
-
-/** Fuzzy search over table / model / column / enum names; best matches first. */
-export function searchSchema(model: SchemaModel, query: string, kinds: ReadonlySet<'table' | 'column' | 'enum'> = new Set(['table', 'column', 'enum'])): SearchMatch[] {
-  const idx = indexOf(model);
-  const cache = idx.keyCache;
-  const spaced = query.replace(/\./g, ' ');
-  const out: SearchMatch[] = [];
-  for (const e of model.entities) {
-    const table = qualifiedName(e);
-    if (kinds.has('table')) {
-      const score = Math.max(matchScore(query, table, cache), matchScore(query, e.name, cache), ...e.modelNames.map((m) => matchScore(query, m, cache)));
-      if (score >= MIN_SCORE) {
-        const detail = `${e.columns.length} cols${e.modelNames.length ? `, model ${e.modelNames.join(', ')}` : ''}${e.external ? ', external' : ''}`;
-        out.push({ kind: e.kind, name: table, detail, score, ref: e.source });
-      }
-    }
-    if (kinds.has('column')) {
-      for (const c of e.columns) {
-        const score = Math.max(matchScore(query, c.name, cache), Math.round(0.9 * matchScore(spaced, `${e.name} ${c.name}`, cache)));
-        if (score < MIN_SCORE) continue;
-        const target = c.references ? ` -> ${nameOf(idx, c.references.entity)}.${c.references.column ?? '?'}${c.references.inferred ? ' (inferred)' : ''}` : '';
-        out.push({ kind: 'column', name: c.name, table, detail: `${columnType(c) || '?'}${c.primaryKey ? ' PK' : ''}${target}`, score, ref: c.source ?? e.source });
-      }
-    }
-  }
-  if (kinds.has('enum')) {
-    for (const en of model.enums) {
-      const name = en.schema ? `${en.schema}.${en.name}` : en.name;
-      const score = Math.max(matchScore(query, name, cache), matchScore(query, en.name, cache));
-      if (score >= MIN_SCORE) out.push({ kind: 'enum', name, detail: en.values.slice(0, 12).join('|') + (en.values.length > 12 ? '|…' : ''), score, ref: en.source });
-      for (const v of en.values) {
-        const vs = matchScore(query, v, cache);
-        if (vs >= 90) out.push({ kind: 'enum value', name: v, table: name, score: vs - 5, ref: en.source });
-      }
-    }
-  }
-  return out.sort((a, b) => b.score - a.score || KIND_ORDER[a.kind] - KIND_ORDER[b.kind] || a.name.length - b.name.length || naturalCompare(`${a.table ?? ''}.${a.name}`, `${b.table ?? ''}.${b.name}`));
-}
-
-function searchTool(model: SchemaModel, args: Args): McpToolResult {
+function searchTool(ctx: McpToolContext, args: Args): McpToolResult {
+  const model = ctx.model;
   const query = reqString(args, 'query');
   const limit = optInt(args, 'limit', 15, 1, 100);
-  const list = optStringList(args, 'kinds');
-  const allowed = ['table', 'column', 'enum'] as const;
-  const kinds = new Set<(typeof allowed)[number]>();
-  for (const k of list ?? allowed) {
+  const kinds = new Set<SearchKind>();
+  for (const k of optStringList(args, 'kinds') ?? SEARCH_KIND_ARGS) {
     const v = k.toLowerCase().replace(/s$/, '');
-    if (!(allowed as readonly string[]).includes(v)) throw new ToolError(`"kinds" entries must be table, column or enum.`);
-    kinds.add(v as (typeof allowed)[number]);
+    if (!(SEARCH_KIND_ARGS as readonly string[]).includes(v)) throw new ToolError(`"kinds" entries must be table, column or enum.`);
+    kinds.add(v as SearchKind);
   }
-  const all = searchSchema(model, query, kinds);
-  const shown = all.slice(0, limit);
+  const all = searchSchema(model, query, { kinds, notes: ctx.notes });
+  const shown = all.slice(0, limit).map((m) => {
+    let detail: string | undefined;
+    if (m.column) detail = columnBrief(model, m.column);
+    else if (m.kind === 'enum' && m.enumDef) detail = m.enumDef.values.slice(0, 12).join('|') + (m.enumDef.values.length > 12 ? '|…' : '');
+    else if (m.entity) detail = `${m.entity.columns.length} cols${m.entity.modelNames.length ? `, model ${m.entity.modelNames.join(', ')}` : ''}${m.entity.external ? ', external' : ''}`;
+    return { ...m, detail };
+  });
   const lines = [all.length ? `${plural(all.length, 'match', 'matches')} for "${query}"${all.length > shown.length ? `, best ${shown.length}` : ''}:` : `No match for "${query}". Try a shorter or different word, or list_tables.`];
   for (const m of shown) {
     const name = m.kind === 'column' ? `${m.table}.${m.name}` : m.kind === 'enum value' ? `${m.table}: ${m.name}` : m.name;
@@ -1001,106 +940,34 @@ function searchTool(model: SchemaModel, args: Args): McpToolResult {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────────────────────
-// get_relations
+// get_relations and find_join_path
 // ─────────────────────────────────────────────────────────────────────────────────────────────
-
-function edgesOf(idx: ModelIndex, id: string, inferred: boolean): Relation[] {
-  const list = idx.adjacency.get(id) ?? [];
-  return inferred ? list : list.filter((r) => r.kind !== 'inferred');
-}
-
-function otherEnd(r: Relation, id: string): string {
-  return r.from === id ? r.to : r.from;
-}
-
-/** Breadth-first distances from `start` up to `depth` hops. */
-function neighbourhood(idx: ModelIndex, start: string, depth: number, inferred: boolean): Map<string, number> {
-  const dist = new Map([[start, 0]]);
-  let frontier = [start];
-  for (let d = 1; d <= depth && frontier.length; d++) {
-    const next: string[] = [];
-    for (const id of frontier) {
-      for (const r of edgesOf(idx, id, inferred)) {
-        const o = otherEnd(r, id);
-        if (!dist.has(o)) {
-          dist.set(o, d);
-          next.push(o);
-        }
-      }
-    }
-    frontier = next;
-  }
-  return dist;
-}
-
-function sqlIdent(name: string): string {
-  return name
-    .split('.')
-    .map((p) => (/^[A-Za-z_][A-Za-z0-9_]*$/.test(p) ? p : `"${p.replace(/"/g, '""')}"`))
-    .join('.');
-}
-
-/** `FROM a JOIN b ON b.id = a.b_id …` for a path, when every step has known, matching key columns. */
-function joinChain(idx: ModelIndex, tables: string[], steps: Relation[]): string | undefined {
-  if (new Set(tables).size !== tables.length) return undefined;
-  const parts = [`FROM ${sqlIdent(nameOf(idx, tables[0]))}`];
-  for (let i = 0; i < steps.length; i++) {
-    const r = steps[i];
-    const here = tables[i];
-    const next = tables[i + 1];
-    if (r.cardinality === 'many-to-many' || !r.fromColumns.length || r.fromColumns.length !== r.toColumns.length) return undefined;
-    const hereCols = r.from === here ? r.fromColumns : r.toColumns;
-    const nextCols = r.from === here ? r.toColumns : r.fromColumns;
-    const a = sqlIdent(nameOf(idx, here));
-    const b = sqlIdent(nameOf(idx, next));
-    parts.push(`JOIN ${b} ON ${nextCols.map((c, k) => `${b}.${sqlIdent(c)} = ${a}.${sqlIdent(hereCols[k])}`).join(' AND ')}`);
-  }
-  return parts.join(' ');
-}
 
 const MAX_PATHS = 5;
 
-/** Up to MAX_PATHS shortest paths from `start` to `goal` (as table id lists plus the relation of each step). */
-function shortestPaths(idx: ModelIndex, start: string, goal: string, maxHops: number, inferred: boolean): { tables: string[]; steps: Relation[] }[] {
-  const dist = new Map([[start, 0]]);
-  const preds = new Map<string, { from: string; rel: Relation }[]>();
-  let frontier = [start];
-  for (let d = 1; d <= maxHops && frontier.length && !dist.has(goal); d++) {
-    const next: string[] = [];
-    for (const id of frontier) {
-      for (const r of edgesOf(idx, id, inferred)) {
-        const o = otherEnd(r, id);
-        if (o === id) continue;
-        const known = dist.get(o);
-        if (known === undefined) {
-          dist.set(o, d);
-          next.push(o);
-        }
-        if ((known ?? d) === d) {
-          const list = preds.get(o) ?? [];
-          list.push({ from: id, rel: r });
-          preds.set(o, list);
-        }
-      }
-    }
-    frontier = next;
-  }
-  if (!dist.has(goal)) return [];
-  const paths: { tables: string[]; steps: Relation[] }[] = [];
-  const walk = (id: string, tables: string[], steps: Relation[]) => {
-    if (paths.length >= MAX_PATHS) return;
-    if (id === start) {
-      paths.push({ tables: [start, ...tables], steps: [...steps] });
-      return;
-    }
-    for (const p of preds.get(id) ?? []) walk(p.from, [id, ...tables], [p.rel, ...steps]);
+/** A join step as a relation (foreign key holder first), for get_relations' `steps`. */
+function stepRelationOut(model: SchemaModel, s: JoinStep): Record<string, unknown> {
+  const r = relationById(model, s.relationId);
+  const [holder, holderCols, target, targetCols] = s.direction === 'forward' ? [s.from, s.fromColumns, s.to, s.toColumns] : [s.to, s.toColumns, s.from, s.fromColumns];
+  const via = s.hiddenJoinTable ? s.hiddenJoinTable.name : r && throughName(model, r);
+  return {
+    from: entityName(model, holder),
+    fromColumns: holderCols,
+    to: entityName(model, target),
+    toColumns: targetCols,
+    cardinality: s.cardinality,
+    kind: s.kind,
+    optional: s.optional,
+    ...(r?.onDelete ? { onDelete: r.onDelete } : {}),
+    ...(r?.onUpdate ? { onUpdate: r.onUpdate } : {}),
+    ...(via ? { through: via } : {}),
+    ...(r?.name ? { name: r.name } : {}),
+    ...(r?.provenance ? { confidence: r.provenance.confidence } : {}),
+    ...loc(r?.source),
   };
-  walk(goal, [], []);
-  return paths;
 }
 
 function getRelations(model: SchemaModel, args: Args): McpToolResult {
-  const idx = indexOf(model);
   const start = requireEntity(model, reqString(args, 'table'));
   const toArg = optString(args, 'to');
   const inferred = optBool(args, 'include_inferred', true);
@@ -1110,58 +977,171 @@ function getRelations(model: SchemaModel, args: Args): McpToolResult {
   if (toArg) {
     const goal = requireEntity(model, toArg);
     if (goal.id === start.id) throw new ToolError('"table" and "to" are the same table.');
-    const maxHops = optInt(args, 'depth', 6, 1, 10);
-    const paths = shortestPaths(idx, start.id, goal.id, maxHops, inferred);
-    const goalName = qualifiedName(goal);
-    const hops = paths[0]?.steps.length ?? 0;
-    const outPaths = paths.map((p) => {
-      const join = joinChain(idx, p.tables, p.steps);
-      return { tables: p.tables.map((id) => nameOf(idx, id)), steps: p.steps.map((r) => relationOut(idx, r)), ...(join ? { join } : {}) };
+    const maxJoins = optInt(args, 'depth', DEFAULT_MAX_JOINS, 1, 10);
+    const plan = planJoins(model, [start.id, goal.id], { alternatives: MAX_PATHS, inferred, maxJoins });
+    const dialect = dialectOf(model, plan.tables);
+    return text(joinPlanText(model, plan, { dialect, maxJoins, noInferred: !inferred }), {
+      mode: 'path',
+      table: startName,
+      to: qualifiedName(goal),
+      hops: plan.joins[0]?.steps.length ?? 0,
+      paths: plan.joins.map((j) => ({
+        tables: j.tables.map((id) => entityName(model, id)),
+        steps: j.steps.map((s) => stepRelationOut(model, s)),
+        join: joinClause(j, model, dialect).join(' '),
+      })),
     });
-    const lines: string[] = [];
-    if (!paths.length) {
-      lines.push(`No connection between ${startName} and ${goalName} within ${maxHops} hops${note}.`);
-    } else {
-      lines.push(`${startName} -> ${goalName}: ${plural(paths.length, 'shortest path')}${paths.length === MAX_PATHS ? ' (first 5)' : ''}, ${plural(hops, 'hop')}${note}`);
-      paths.forEach((p, i) => {
-        lines.push(`${i + 1}. ${outPaths[i].tables.join(' - ')}`);
-        for (const r of p.steps) lines.push(`   ${relationText(idx, r)}`);
-        if (outPaths[i].join) lines.push(`   ${outPaths[i].join}`);
-      });
-    }
-    return text(lines.join('\n'), { mode: 'path', table: startName, to: goalName, hops, paths: outPaths });
   }
 
   const depth = optInt(args, 'depth', 1, 1, 4);
   const limit = optInt(args, 'limit', 80, 1, 400);
-  const dist = neighbourhood(idx, start.id, depth, inferred);
-  const seen = new Set<string>();
-  const rels: { r: Relation; d: number }[] = [];
-  for (const [id, d] of dist) {
-    if (d >= depth) continue;
-    for (const r of edgesOf(idx, id, inferred)) {
-      if (seen.has(r.id)) continue;
-      seen.add(r.id);
-      rels.push({ r, d: d + 1 });
-    }
-  }
-  rels.sort((a, b) => a.d - b.d || naturalCompare(relationText(idx, a.r), relationText(idx, b.r)));
+  const around = relationsAround(model, start.id, { depth, inferred });
+  const rels = [...around.relations].sort((a, b) => a.distance - b.distance || naturalCompare(relationText(model, a.relation), relationText(model, b.relation)));
   const shown = rels.slice(0, limit);
-  const tables = [...dist].sort((a, b) => a[1] - b[1] || naturalCompare(nameOf(idx, a[0]), nameOf(idx, b[0]))).map(([id, d]) => ({ name: nameOf(idx, id), distance: d }));
-  const inferredCount = shown.filter((x) => x.r.kind === 'inferred').length;
+  const tables = [...around.tables]
+    .sort((a, b) => a.distance - b.distance || naturalCompare(entityName(model, a.id), entityName(model, b.id)))
+    .map((t) => ({ name: entityName(model, t.id), distance: t.distance }));
+  const inferredCount = shown.filter((x) => x.relation.kind === 'inferred').length;
   const lines = [
     rels.length
       ? `${startName}: ${plural(tables.length - 1, 'table')} within ${plural(depth, 'hop')}, ${plural(rels.length, 'relation')}${inferredCount ? ` (${inferredCount} inferred)` : ''}${note}${shown.length < rels.length ? `; first ${shown.length} shown` : ''}`
       : `${startName} has no relations${note}.`,
   ];
-  for (const { r, d } of shown) lines.push(`${depth > 1 ? `[${d}] ` : ''}${relationText(idx, r)}`);
+  for (const x of shown) lines.push(`${depth > 1 ? `[${x.distance}] ` : ''}${relationText(model, x.relation)}`);
   return text(lines.join('\n'), {
     mode: 'neighbourhood',
     table: startName,
     depth,
     tables,
-    relations: shown.map((x) => relationOut(idx, x.r)),
+    relations: shown.map((x) => relationOut(model, x.relation)),
     truncated: shown.length < rels.length,
+  });
+}
+
+const MAX_JOIN_TABLES = 10;
+
+function joinOut(model: SchemaModel, j: Join, dialect: SqlDialect): Record<string, unknown> {
+  const kinds = joinKinds(j.steps);
+  return {
+    tables: j.tables.map((id) => entityName(model, id)),
+    joins: j.steps.length,
+    ...(j.weight !== undefined ? { weight: j.weight } : {}),
+    inferred: j.steps.filter((s) => s.kind === 'inferred').length,
+    guessed: j.steps.some((s) => s.guessed),
+    steps: j.steps.map((s, i) => ({
+      from: entityName(model, s.from),
+      to: entityName(model, s.to),
+      join: kinds[i],
+      on: describeStep(s, (id) => entityName(model, id)),
+      fromColumns: s.fromColumns,
+      toColumns: s.toColumns,
+      kind: s.kind,
+      cardinality: s.cardinality,
+      optional: s.optional,
+      ...(s.hiddenJoinTable?.name ? { joinTable: s.hiddenJoinTable.name } : {}),
+      ...(s.guessed ? { guessed: true } : {}),
+    })),
+    join: joinClause(j, model, dialect).join(' '),
+  };
+}
+
+function findJoinPathTool(model: SchemaModel, args: Args): McpToolResult {
+  const names = optStringList(args, 'tables') ?? [];
+  if (names.length < 2) throw new ToolError('"tables" needs at least two tables, e.g. ["users", "products"].');
+  if (names.length > MAX_JOIN_TABLES) throw new ToolError(`"tables" takes at most ${MAX_JOIN_TABLES} tables.`);
+  const ids = [...new Set(names.map((n) => requireEntity(model, n).id))];
+  if (ids.length < 2) throw new ToolError('"tables" names the same table twice: pass at least two different tables.');
+  const dialectArg = optString(args, 'dialect');
+  const dialect = dialectArg ? parseDialect(dialectArg) : dialectOf(model, ids);
+  if (!dialect) throw new ToolError(`"dialect" must be one of ${SQL_DIALECTS.map((d) => d.id).join(', ')}.`);
+  const inferred = optBool(args, 'include_inferred', true);
+  const plan = planJoins(model, ids, { alternatives: optInt(args, 'alternatives', 3, 1, MAX_PATHS), inferred });
+  return text(joinPlanText(model, plan, { dialect, select: true, noInferred: !inferred }), {
+    tables: ids.map((id) => entityName(model, id)),
+    dialect,
+    connected: plan.joins.length > 0,
+    paths: plan.joins.map((j) => joinOut(model, j, dialect)),
+    ...(plan.joins.length ? { sql: toSelectSql(plan.joins[0], model, { dialect }) } : {}),
+    unreachable: plan.unreachable.map((id) => entityName(model, id)),
+  });
+}
+
+// ─────────────────────────────────────────────────────────────────────────────────────────────
+// delete_impact
+// ─────────────────────────────────────────────────────────────────────────────────────────────
+
+function impactEdgeOut(model: SchemaModel, e: ImpactEdge): Record<string, unknown> {
+  return {
+    from: entityName(model, e.from),
+    fromColumns: e.fromColumns,
+    to: entityName(model, e.to),
+    toColumns: e.toColumns,
+    onDelete: DELETE_ACTION_LABELS[e.action],
+    ...(e.declared ? { declared: e.declared } : {}),
+    kind: e.kind,
+    ...(e.manyToMany ? { manyToMany: true } : {}),
+    ...loc(relationById(model, e.relationId)?.source),
+  };
+}
+
+function deleteImpactTool(model: SchemaModel, args: Args): McpToolResult {
+  const e = requireEntity(model, reqString(args, 'table'));
+  const max = optInt(args, 'max_tables', 100, 1, 500);
+  const impact = impactOf(model, e.id);
+  let left = max;
+  const layers: Record<string, unknown>[] = [];
+  impact.layers.forEach((layer, i) => {
+    const shown = layer.slice(0, Math.max(0, left));
+    left -= shown.length;
+    if (shown.length) {
+      layers.push({ distance: i + 1, tables: shown.map((n) => ({ name: entityName(model, n.id), effect: n.effect, via: n.via.map((v) => impactEdgeOut(model, v)) })) });
+    }
+  });
+  return text(impactText(model, impact, max), {
+    table: qualifiedName(e),
+    summary: impact.summary,
+    counts: impact.counts,
+    total: impact.nodes.length,
+    layers,
+    selfReferences: impact.selfReferences.map((s) => impactEdgeOut(model, s)),
+    notes: impact.notes,
+    truncated: impact.nodes.length > max,
+  });
+}
+
+// ─────────────────────────────────────────────────────────────────────────────────────────────
+// lint_schema
+// ─────────────────────────────────────────────────────────────────────────────────────────────
+
+function lintTool(ctx: McpToolContext, args: Args): McpToolResult {
+  const model = ctx.model;
+  const tableArg = optString(args, 'table');
+  const e = tableArg ? requireEntity(model, tableArg) : undefined;
+  const minSeverity = optEnum(args, 'min_severity', SEVERITIES, 'info');
+  const only = optStringList(args, 'rules');
+  const limit = optInt(args, 'limit', 50, 1, 500);
+  const rules: Partial<Record<RuleId, RuleLevel>> = { ...ctx.lintRules };
+  for (const id of only ?? []) {
+    if (!isRuleId(id)) throw new ToolError(`Unknown rule "${id}". Rules: ${RULES.map((r) => r.id).join(', ')}.`);
+    // Asking for a rule turns it on, even when it is off by default or in the settings.
+    if ((rules[id] ?? RULES.find((r) => r.id === id)?.severity) === 'off') rules[id] = 'info';
+  }
+  const findings = lintFindings(model, { entityId: e?.id, minSeverity, rules }).filter((f) => !only || only.includes(f.rule));
+  const shown = findings.slice(0, limit);
+  return text(lintText(findings, { limit, scope: e && qualifiedName(e) }), {
+    ...(e ? { table: qualifiedName(e) } : {}),
+    total: findings.length,
+    counts: lintCounts(findings),
+    findings: shown.map((f) => ({
+      rule: f.rule,
+      severity: f.severity,
+      message: f.message,
+      ...(f.entityId ? { table: entityName(model, f.entityId) } : {}),
+      ...(f.column ? { column: f.column } : {}),
+      ...(f.hint ? { hint: f.hint } : {}),
+      ...loc(f.ref),
+    })),
+    truncated: findings.length > shown.length,
   });
 }
 
@@ -1173,7 +1153,6 @@ const MAX_WHOLE_DIAGRAM = 60;
 const MAX_DIAGRAM_TABLES = 150;
 
 function getDiagram(model: SchemaModel, args: Args): McpToolResult {
-  const idx = indexOf(model);
   const names = optStringList(args, 'tables');
   const format = optEnum(args, 'format', ['mermaid', 'dbml'] as const, 'mermaid');
   const columns = optEnum(args, 'columns', ['auto', 'all', 'keys', 'none'] as const, 'auto');
@@ -1187,12 +1166,12 @@ function getDiagram(model: SchemaModel, args: Args): McpToolResult {
     const depth = optInt(args, 'depth', 1, 0, 3);
     const dist = new Map<string, number>();
     for (const root of roots) {
-      for (const [id, d] of neighbourhood(idx, root, depth, inferred)) if (d < (dist.get(id) ?? Infinity)) dist.set(id, d);
+      for (const t of relationsAround(model, root, { depth, inferred }).tables) if (t.distance < (dist.get(t.id) ?? Infinity)) dist.set(t.id, t.distance);
     }
-    const ordered = [...dist].sort((a, b) => a[1] - b[1] || naturalCompare(nameOf(idx, a[0]), nameOf(idx, b[0]))).map(([id]) => id);
+    const ordered = [...dist].sort((a, b) => a[1] - b[1] || naturalCompare(entityName(model, a[0]), entityName(model, b[0]))).map(([id]) => id);
     truncated = ordered.length > MAX_DIAGRAM_TABLES;
     ids = ordered.slice(0, MAX_DIAGRAM_TABLES);
-    scope = `${plural(ids.length, 'table')}: ${roots.map((id) => nameOf(idx, id)).join(', ')}${depth ? ` + neighbours to depth ${depth}` : ''}${truncated ? ` (capped at ${MAX_DIAGRAM_TABLES})` : ''}`;
+    scope = `${plural(ids.length, 'table')}: ${roots.map((id) => entityName(model, id)).join(', ')}${depth ? ` + neighbours to depth ${depth}` : ''}${truncated ? ` (capped at ${MAX_DIAGRAM_TABLES})` : ''}`;
   } else if (model.entities.length > MAX_WHOLE_DIAGRAM) {
     throw new ToolError(
       `The schema has ${model.entities.length} tables; pass "tables" (plus "depth") to draw a readable subset, or read the dbnext://schema.mermaid resource for everything.`,
@@ -1259,9 +1238,15 @@ export async function callTool(ctx: McpToolContext, name: string, args: Args = {
       case 'describe_table':
         return describeTable(ctx, args);
       case 'search_schema':
-        return searchTool(ctx.model, args);
+        return searchTool(ctx, args);
       case 'get_relations':
         return getRelations(ctx.model, args);
+      case 'find_join_path':
+        return findJoinPathTool(ctx.model, args);
+      case 'delete_impact':
+        return deleteImpactTool(ctx.model, args);
+      case 'lint_schema':
+        return lintTool(ctx, args);
       case 'get_diagram':
         return getDiagram(ctx.model, args);
       case 'rescan':
@@ -1294,7 +1279,7 @@ export const MCP_RESOURCE_TEMPLATES: readonly McpResourceTemplate[] = [
 /** URI of a table resource: its qualified name when that resolves back to it, else its id. */
 export function tableUri(model: SchemaModel, e: Entity): string {
   const name = qualifiedName(e);
-  return `${TABLE_PREFIX}${encodeURIComponent(findEntity(model, name).entity === e ? name : e.id)}`;
+  return `${TABLE_PREFIX}${encodeURIComponent(lookupEntity(model, name).entity === e ? name : e.id)}`;
 }
 
 const PAGE_SIZE = 200;
@@ -1329,6 +1314,6 @@ export function readResource(ctx: McpToolContext, uri: string): McpResourceConte
   } catch {
     return undefined;
   }
-  const found = findEntity(model, name);
+  const found = lookupEntity(model, name);
   return found.entity ? { uri, mimeType: 'text/plain', text: describeEntityText(model, found.entity, ctx.notes) } : undefined;
 }

@@ -15,7 +15,7 @@ import {
 } from '../../src/extension/chatParticipant';
 import type { ChatRequestLike, ChatResponseStreamLike, ChatResultLike, LanguageModelChatLike, LanguageModelChatMessageLike } from '../../src/extension/lmApi';
 import { centralEntities } from '../../src/core/aiContext';
-import { shopModel } from './aiFixtures';
+import { modelOf, shopModel } from './aiFixtures';
 
 const shop = shopModel();
 
@@ -150,6 +150,13 @@ describe('/find', () => {
     expect(m.calls).toHaveLength(0);
   });
 
+  it('finds enums and enum values with the shared fuzzy search', async () => {
+    const { stream, result } = await run(env(shop), request('OrderStatus', 'find'));
+    expect(stream.text).toContain('- `order_status` enum: `pending`, `paid`, `shipped`, `cancelled`');
+    expect(result.metadata).toMatchObject({ command: 'find' });
+    expect((await run(env(shop), request('custmers', 'find'))).stream.text).toContain('- `customers` table, 4 columns');
+  });
+
   it('explains empty and unmatched searches', async () => {
     expect((await run(env(shop), request('', 'find'))).stream.text).toContain('Type what to look for');
     expect((await run(env(shop), request('invoice', 'find'))).stream.text).toContain('No table or column matches `invoice`');
@@ -262,6 +269,36 @@ describe('/sql and questions', () => {
     expect((result.metadata as { entities: string[] }).entities[0]).toBe('customers');
   });
 
+  it('puts the exact join path between the requested tables into the context', async () => {
+    const m = fakeModel(['```sql\nSELECT 1;\n```']);
+    const { result } = await run(env(shop), request('products bought by each customer', 'sql', m.lm));
+    const [system, context] = m.calls[0];
+    expect(system.text).toContain('When the context lists "Join paths", follow them');
+    expect(context.text).toContain(
+      [
+        '-- Path: customers - orders - order_items - products',
+        '--   FROM customers',
+        '--   JOIN orders ON orders.customer_id = customers.id',
+        '--   JOIN order_items ON order_items.order_id = orders.id',
+        '--   JOIN products ON products.id = order_items.product_id',
+      ].join('\n'),
+    );
+    // The intermediate tables are in the context even though the request does not name them.
+    expect(context.text).toContain('TABLE order_items');
+    expect(context.text.indexOf('-- Join paths between customers, products')).toBeGreaterThan(context.text.indexOf('-- Relations'));
+    expect(context.text).toContain('User request:\nproducts bought by each customer');
+    expect(result.metadata).toMatchObject({ command: 'sql' });
+
+    const unrelated = fakeModel(['x']);
+    await run(env(shop), request('customers and the audit log', 'sql', unrelated.lm));
+    expect(unrelated.calls[0][1].text).toContain('-- No chain of known relations joins');
+
+    // Free-form questions do not get join paths.
+    const ask = fakeModel(['x']);
+    await run(env(shop), request('products bought by each customer', undefined, ask.lm));
+    expect(ask.calls[0].at(-1)!.text).not.toContain('-- Join paths');
+  });
+
   it('asks for a description when /sql is empty', async () => {
     const m = fakeModel(['never']);
     expect((await run(env(shop), request(' ', 'sql', m.lm))).stream.text).toContain('Describe the query after `/sql`');
@@ -315,6 +352,63 @@ describe('/sql and questions', () => {
   });
 });
 
+describe('/impact', () => {
+  it('lists what deleting a row cascades to, layer by layer, with links to the foreign keys', async () => {
+    const m = fakeModel(['never']);
+    const { stream, result } = await run(env(shop), request('Customer', 'impact', m.lm));
+    expect(stream.text).toContain('### Deleting a row of `customers`');
+    expect(stream.text).toContain('Deleting a row in customers');
+    expect(stream.text).toContain('**Referencing `customers` directly**\n\n- `orders`: Deleted (cascade) via `orders.customer_id -> customers.id ON DELETE CASCADE`');
+    expect(stream.text).toContain('**2 references away**');
+    expect(stream.text).toContain('- `order_items`: No ON DELETE declared');
+    expect(stream.of('anchor').map((a) => a.title)).toEqual(['db/schema.sql:12', 'db/schema.sql:25']);
+    expect(buttons(stream)[0].arguments).toEqual(['customers']);
+    expect(result.metadata).toEqual({ command: 'impact', entities: ['customers', 'orders', 'order_items'] });
+    expect(m.calls).toHaveLength(0);
+  });
+
+  it('asks for a table and suggests names', async () => {
+    expect((await run(env(shop), request('', 'impact'))).stream.text).toContain('Name a table after `/impact`');
+    const unknown = await run(env(shop), request('customer_profile', 'impact'));
+    expect(unknown.stream.text).toContain('DBNext found no table, collection or model named `customer_profile`. Did you mean `customers`');
+    expect((await run(env(shop), request('audit_log', 'impact'))).stream.text).toContain('Nothing references audit\\_log: deleting a row affects no other table.');
+  });
+});
+
+describe('/lint', () => {
+  const messy = modelOf({ 'db/schema.sql': 'CREATE TABLE logs (message text);\nCREATE TABLE users (id int PRIMARY KEY, balance float);\nCREATE TABLE posts (id int PRIMARY KEY, user_id int REFERENCES users(id));' });
+
+  it('lists Schema Doctor findings with fixes and links, most severe first', async () => {
+    const m = fakeModel(['never']);
+    const { stream, result } = await run(env(messy), request('', 'lint', m.lm));
+    expect(stream.text).toMatch(/^\*\*Schema Doctor: \d+ errors?, \d+ warnings?, \d+ infos?\.\*\*/);
+    expect(stream.text).toContain('- **warning** `no-primary-key` Table logs has no primary key\.');
+    expect(stream.text).toContain('_Fix:_ Add a primary key');
+    expect(stream.of('anchor').map((a) => a.title)).toContain('db/schema.sql:1');
+    expect((result.metadata as { command: string }).command).toBe('lint');
+    expect(m.calls).toHaveLength(0);
+  });
+
+  it('narrows to one table and applies the configured rule levels', async () => {
+    const users = await run(env(messy), request('users', 'lint'));
+    expect(users.stream.text).toContain('**Schema Doctor · `users`:');
+    expect(users.stream.text).toContain('`fk-not-indexed`');
+    expect(users.stream.text).not.toContain('`no-primary-key`');
+    expect(users.result.metadata).toMatchObject({ entities: expect.arrayContaining(['users']) });
+
+    const off = await run({ ...env(messy), lintRules: () => ({ 'no-primary-key': 'off' }) }, request('logs', 'lint'));
+    expect(off.stream.text).toBe('**Schema Doctor · `logs`: no problems.**\n\n');
+    expect((await run(env(messy), request('nope', 'lint'))).stream.text).toContain('DBNext found no table, collection or model named `nope`');
+  });
+
+  it('caps long reports and links to the Problems view', async () => {
+    const many = modelOf({ 'db/schema.sql': Array.from({ length: 40 }, (_, i) => `CREATE TABLE t${i} (message text);`).join('\n') });
+    const { stream } = await run(env(many), request('', 'lint'));
+    expect(stream.text).toContain('_… and 10 more._');
+    expect(buttons(stream).map((b) => b.command)).toContain('dbnext.showSchemaProblems');
+  });
+});
+
 describe('history and followups', () => {
   it('reads request and response turns structurally', () => {
     expect(
@@ -341,6 +435,8 @@ describe('history and followups', () => {
     expect(chatFollowups(r('explain-suggest', ['customers', 'orders']), shop)).toHaveLength(2);
     expect(chatFollowups(r('sql', ['orders']), shop)).toEqual([{ prompt: 'orders', command: 'explain', label: 'Explain orders' }]);
     expect(chatFollowups(r('diagram', ['orders', 'customers']), shop)).toHaveLength(1);
+    expect(chatFollowups(r('impact', ['customers', 'orders']), shop).map((f) => f.command)).toEqual(['diagram', 'lint']);
+    expect(chatFollowups(r('lint', ['orders']), shop).map((f) => `${f.command} ${f.prompt}`)).toEqual(['explain orders', 'impact orders']);
     expect(chatFollowups(r('ask', ['gone']), shop)).toEqual([]);
     expect(chatFollowups({}, shop)).toEqual([]);
     expect(chatFollowups(r('find', ['orders']), undefined)).toEqual([]);

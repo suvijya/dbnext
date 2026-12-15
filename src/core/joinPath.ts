@@ -903,6 +903,26 @@ export const DELETE_ACTION_LABELS: Readonly<Record<DeleteAction, string>> = {
   unknown: 'not declared',
 };
 
+/** Short label of each effect: the map's impact mode, MCP, the language model tools and chat all use the same words. */
+export const IMPACT_EFFECT_LABELS: Readonly<Record<ImpactEffect, string>> = {
+  cascade: 'Deleted (cascade)',
+  blocked: 'Blocks the delete',
+  'set null': 'Set to NULL',
+  'set default': 'Set to default',
+  unknown: 'No ON DELETE declared',
+  indirect: 'Not reached',
+};
+
+/** One-sentence explanation of each effect. */
+export const IMPACT_EFFECT_HINTS: Readonly<Record<ImpactEffect, string>> = {
+  cascade: 'Its referencing rows are deleted too.',
+  blocked: 'RESTRICT / NO ACTION: the delete fails while rows here still reference it.',
+  'set null': 'Its foreign key is set to NULL; the rows stay.',
+  'set default': 'Its foreign key is set to its default; the rows stay.',
+  unknown: 'No ON DELETE is declared in code: the database default (usually NO ACTION) or ORM logic decides.',
+  indirect: 'References it only through rows that survive the delete.',
+};
+
 /** Most severe first: one effect is shown per table. */
 const EFFECT_ORDER: readonly ImpactEffect[] = ['blocked', 'cascade', 'set null', 'set default', 'unknown', 'indirect'];
 

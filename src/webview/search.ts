@@ -1,10 +1,13 @@
 /**
  * Pure search over tables and columns: substring + subsequence (fuzzy) matching with highlight
- * ranges and a relevance score. No DOM — unit tested in test/unit/webview.
+ * ranges and a relevance score, plus the AI surfaces' name matcher (core/nameMatch.ts) for table
+ * names that only match as a variant (`person` for "people", `user` for "users", one typo).
+ * No DOM — unit tested in test/unit/webview.
  */
 
 import type { Entity } from '../core/model';
 import { qualifiedName } from '../core/format';
+import { matchScore, type NameKeyCache } from '../core/nameMatch';
 
 export interface SearchItem {
   entityId: string;
@@ -76,9 +79,23 @@ function fuzzyRanges(hay: string, needle: string): MatchRange[] | null {
   return ranges;
 }
 
+/** Name keys of table labels, reused across keystrokes; cleared when it grows past {@link MAX_KEYS}. */
+const keyCache: NameKeyCache = new Map();
+const MAX_KEYS = 20_000;
+/** Lowest {@link matchScore} accepted for a table that matched neither as a substring nor fuzzily (one typo is 55). */
+const VARIANT_MIN = 55;
+
+/** A table name that only matches as a singular / plural / case variant or with a typo: scored below fuzzy hits, no highlight. */
+function variantScore(item: SearchItem, query: string): number | null {
+  if (item.kind !== 'table') return null;
+  if (keyCache.size > MAX_KEYS) keyCache.clear();
+  const s = matchScore(query, item.label, keyCache);
+  return s >= VARIANT_MIN ? 2 * s : null;
+}
+
 /**
  * Scores a single item against a (lower-cased) query. Higher is better; null = no match.
- * Exact > prefix > word-boundary substring > substring > fuzzy; tables outrank columns.
+ * Exact > prefix > word-boundary substring > substring > fuzzy > name variant; tables outrank columns.
  */
 export function scoreItem(item: SearchItem, query: string): SearchHit | null {
   const hay = item.haystack;
@@ -97,7 +114,10 @@ export function scoreItem(item: SearchItem, query: string): SearchHit | null {
     const span = ranges[ranges.length - 1].end - ranges[0].start;
     score = 240 - span - ranges.length * 4 - ranges[0].start;
   } else {
-    return null;
+    const variant = variantScore(item, query);
+    if (variant === null) return null;
+    score = variant;
+    ranges = [];
   }
 
   if (item.kind === 'column') score -= 50;

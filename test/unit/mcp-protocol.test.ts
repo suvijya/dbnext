@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { LATEST_PROTOCOL_VERSION, LineSplitter, McpServer, RPC_ERROR, type McpHost } from '../../src/core/mcpProtocol';
 import type { SchemaModel } from '../../src/core/model';
-import { shopModel } from './mcp-fixture';
+import { modelFrom, shopModel } from './mcp-fixture';
 
 interface Message {
   jsonrpc: string;
@@ -51,6 +51,7 @@ describe('McpServer lifecycle', () => {
       serverInfo: { name: 'dbnext', version: '9.9.9' },
     });
     expect(r.result?.instructions).toContain('describe_table');
+    for (const tool of ['find_join_path', 'delete_impact', 'lint_schema']) expect(r.result?.instructions).toContain(tool);
     expect(server.initialized).toBe(false);
     expect(await feed({ jsonrpc: '2.0', method: 'notifications/initialized' })).toEqual([]);
     expect(server.initialized).toBe(true);
@@ -147,6 +148,15 @@ describe('McpServer tools and resources', () => {
     const r = await request(1, 'tools/call', { name: 'rescan', arguments: {} });
     expect(scans).toBe(1);
     expect(r.result?.structuredContent).toMatchObject({ changed: false });
+  });
+
+  it('applies the Schema Doctor rule levels of the host to lint_schema', async () => {
+    const model = modelFrom({ 'db/schema.sql': 'CREATE TABLE logs (message text);' });
+    const configured = setup({ model: () => model, lintRules: () => ({ 'no-primary-key': 'error' }) });
+    const r = await configured.request(1, 'tools/call', { name: 'lint_schema', arguments: {} });
+    expect(r.result?.structuredContent).toMatchObject({ total: 1, findings: [{ rule: 'no-primary-key', severity: 'error' }] });
+    const defaults = setup({ model: () => model });
+    expect((await defaults.request(1, 'tools/call', { name: 'lint_schema', arguments: {} })).result?.structuredContent).toMatchObject({ findings: [{ severity: 'warning' }] });
   });
 });
 

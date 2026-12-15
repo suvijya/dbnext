@@ -1,7 +1,8 @@
 import { describe, expect, it } from 'vitest';
-import { MCP_RESOURCES, MCP_TOOLS, callTool, findEntity, findTool, listResources, matchScore, nameKey, readResource, searchSchema, type McpToolContext, type McpToolResult } from '../../src/core/mcpTools';
+import { MCP_RESOURCES, MCP_TOOLS, callTool, findTool, listResources, mcpInstructions, readResource, type McpToolContext, type McpToolResult } from '../../src/core/mcpTools';
 import type { SchemaModel } from '../../src/core/model';
 import { emptyNotes, withColumnNote, withTableNote } from '../../src/core/notes';
+import { searchSchema } from '../../src/core/schemaQuery';
 import { SHOP_SQL, modelFrom, schemaErrors, shopModel } from './mcp-fixture';
 
 const notes = withColumnNote(withTableNote(emptyNotes(), 'orders', 'Never delete rows; archive them.'), 'users', 'email', 'Lower-cased on write.');
@@ -22,7 +23,7 @@ describe('MCP tool definitions', () => {
   it('declares unique tools with object schemas and descriptions', () => {
     const names = MCP_TOOLS.map((t) => t.name);
     expect(new Set(names).size).toBe(names.length);
-    expect(names).toEqual(['schema_overview', 'list_tables', 'describe_table', 'search_schema', 'get_relations', 'get_diagram', 'rescan']);
+    expect(names).toEqual(['schema_overview', 'list_tables', 'describe_table', 'search_schema', 'get_relations', 'find_join_path', 'delete_impact', 'lint_schema', 'get_diagram', 'rescan']);
     for (const t of MCP_TOOLS) {
       expect(t.inputSchema.type).toBe('object');
       if (t.outputSchema) expect(t.outputSchema.type).toBe('object');
@@ -34,26 +35,10 @@ describe('MCP tool definitions', () => {
   });
 });
 
-describe('name matching', () => {
-  it('normalizes case, separators and plurals', () => {
-    expect(nameKey('OrderItems')).toBe('orderitem');
-    expect(nameKey('order_items')).toBe(nameKey('orderItem'));
-    expect(matchScore('users', 'users')).toBe(100);
-    expect(matchScore('User', 'users')).toBe(95);
-    expect(matchScore('order', 'order_items')).toBeGreaterThan(matchScore('order', 'reorder_log'));
-    expect(matchScore('prodcts', 'products')).toBeGreaterThan(40);
-    expect(matchScore('authorId', 'id')).toBeLessThan(30);
-    expect(matchScore('xyz', 'users')).toBe(0);
-  });
-
-  it('resolves tables by id, qualified name, model name and variants', () => {
-    const m = shopModel();
-    expect(findEntity(m, 'orders').entity?.id).toBe('orders');
-    expect(findEntity(m, 'Order').entity?.id).toBe('orders');
-    expect(findEntity(m, 'OrderItem').entity?.id).toBe('order_items');
-    expect(findEntity(m, 'audit.events').entity?.id).toBe('audit.events');
-    expect(findEntity(m, '"events"').entity?.id).toBe('audit.events');
-    expect(findEntity(m, 'nope').entity).toBeUndefined();
+describe('MCP instructions', () => {
+  it('point agents at the join, impact and lint tools', () => {
+    const text = mcpInstructions('shop');
+    for (const tool of ['find_join_path', 'delete_impact', 'lint_schema']) expect(text).toContain(tool);
   });
 });
 
@@ -161,11 +146,99 @@ describe('MCP tools', () => {
     const path = (r.data.paths as { tables: string[]; join?: string }[])[0];
     expect(path.tables).toEqual(['users', 'orders', 'order_items', 'products']);
     expect(path.join).toBe('FROM users JOIN orders ON orders.user_id = users.id JOIN order_items ON order_items.order_id = orders.id JOIN products ON products.id = order_items.product_id');
-    expect(r.text).toContain('users -> products: 1 shortest path, 3 hops');
+    expect(r.text).toContain('users -> products: 3 joins, cheapest first');
+    expect(r.text).toContain('orders.user_id -> users.id (foreign key)');
 
     const none = await call('get_relations', { table: 'audit.events', to: 'orders', include_inferred: false });
     expect(none.text).toContain('No connection between audit.events and orders');
     expect((await call('get_relations', { table: 'users', to: 'users' })).isError).toBe(true);
+  });
+
+  it('find_join_path returns the chain, alternatives and SQL in the project dialect', async () => {
+    const r = await call('find_join_path', { tables: ['User', 'products'] });
+    expect(r.isError).toBeUndefined();
+    expect(r.data).toMatchObject({ tables: ['users', 'products'], dialect: 'postgresql', connected: true, unreachable: [] });
+    const [best] = r.data.paths as { tables: string[]; joins: number; steps: { join: string; on: string }[]; join: string }[];
+    expect(best.tables).toEqual(['users', 'orders', 'order_items', 'products']);
+    expect(best.steps.map((s) => s.on)).toEqual(['orders.user_id -> users.id', 'order_items.order_id -> orders.id', 'order_items.product_id -> products.id']);
+    expect(best.join).toBe('FROM users JOIN orders ON orders.user_id = users.id JOIN order_items ON order_items.order_id = orders.id JOIN products ON products.id = order_items.product_id');
+    expect(r.data.sql).toContain('JOIN products AS p ON p.id = oi.product_id');
+    expect(r.text).toContain('SQL (PostgreSQL):');
+
+    // Same paths as get_relations with `to`
+    const rel = await call('get_relations', { table: 'users', to: 'products' });
+    expect((rel.data.paths as { tables: string[] }[]).map((p) => p.tables)).toEqual((r.data.paths as { tables: string[] }[]).map((p) => p.tables));
+
+    const mssql = await call('find_join_path', { tables: ['users', 'orders'], dialect: 'mssql' });
+    expect(mssql.data.dialect).toBe('sqlserver');
+    expect(mssql.data.sql).toContain('SELECT TOP (100)');
+    expect(mssql.text).toContain('SQL (SQL Server):');
+
+    const three = await call('find_join_path', { tables: ['users', 'products', 'order_items'] });
+    expect((three.data.paths as { tables: string[] }[])).toHaveLength(1);
+    expect(three.text).toContain('Joining users, products, order_items: 3 joins across 4 tables');
+
+    const none = await call('find_join_path', { tables: ['audit.events', 'products'], include_inferred: false });
+    expect(none.data).toMatchObject({ connected: false, paths: [], unreachable: ['products'] });
+    expect(none.text).toContain('Do not invent a join');
+
+    expect((await call('find_join_path', { tables: ['users'] })).isError).toBe(true);
+    expect((await call('find_join_path', { tables: ['users', 'Users'] })).isError).toBe(true);
+    expect((await call('find_join_path', { tables: ['users', 'orders'], dialect: 'cobol' })).text).toContain('"dialect" must be one of');
+  });
+
+  it('delete_impact lists cascades layer by layer', async () => {
+    const r = await call('delete_impact', { table: 'users' });
+    expect(r.isError).toBeUndefined();
+    expect(r.data).toMatchObject({ table: 'users', total: 3, truncated: false });
+    expect((r.data.counts as Record<string, number>).cascade).toBe(2);
+    const layers = r.data.layers as { distance: number; tables: { name: string; effect: string; via: { onDelete: string }[] }[] }[];
+    expect(layers[0].tables.find((t) => t.name === 'orders')).toMatchObject({ effect: 'cascade', via: [{ onDelete: 'CASCADE', file: 'db/schema.sql', line: 3 }] });
+    expect(layers[1].tables.map((t) => t.name)).toEqual(['order_items']);
+    expect(r.text).toContain('Deleting a row in users');
+    expect(r.text).toContain('orders: Deleted (cascade) via orders.user_id -> users.id ON DELETE CASCADE');
+    expect(r.text).toContain('audit.events: No ON DELETE declared via audit.events.user_id -> users.id ON DELETE not declared (inferred)');
+
+    const capped = await call('delete_impact', { table: 'users', max_tables: 1 });
+    expect(capped.data.truncated).toBe(true);
+    expect(capped.text).toContain('… 2 more dependent tables not listed.');
+    expect((await call('delete_impact', { table: 'products' })).data.total).toBe(1);
+  });
+
+  it('lint_schema reports Schema Doctor findings, filtered by table, severity and rule', async () => {
+    const model = modelFrom({
+      'db/schema.sql': `${SHOP_SQL}CREATE TABLE logs (message text);\nCREATE TABLE payments (id serial PRIMARY KEY, order_id bigint REFERENCES orders(id), amount float NOT NULL);\n`,
+    });
+    const lint = (args: Record<string, unknown> = {}, extra: Partial<McpToolContext> = {}) => call('lint_schema', args, ctx(model, extra));
+    const rules = (r: { data: Record<string, unknown> }) => (r.data.findings as { rule: string }[]).map((f) => f.rule);
+
+    const all = await lint();
+    expect(all.isError).toBeUndefined();
+    expect(all.data).toMatchObject({ total: 3, counts: { error: 0, warning: 2, info: 1 }, truncated: false });
+    expect(rules(all)).toEqual(['no-primary-key', 'money-float', 'fk-not-indexed']);
+    expect(all.text.split('\n')[0]).toBe('Schema Doctor: 0 errors, 2 warnings, 1 info.');
+    expect(all.text).toContain('warning no-primary-key: Table logs has no primary key. · db/schema.sql:9');
+    expect(all.text).toContain('  Fix: Add an index on (order_id)');
+    expect((all.data.findings as Record<string, unknown>[])[1]).toMatchObject({ table: 'payments', column: 'amount', file: 'db/schema.sql', line: 10 });
+
+    // A table's findings include the foreign keys pointing at it.
+    const orders = await lint({ table: 'Order' });
+    expect(orders.data.table).toBe('orders');
+    expect(rules(orders)).toEqual(['fk-not-indexed']);
+    expect(orders.text.split('\n')[0]).toBe('Schema Doctor for orders: 0 errors, 0 warnings, 1 info.');
+
+    expect(rules(await lint({ min_severity: 'warning' }))).toEqual(['no-primary-key', 'money-float']);
+    expect(rules(await lint({ rules: ['money-float'] }))).toEqual(['money-float']);
+    expect(rules(await lint({}, { lintRules: { 'fk-not-indexed': 'off' } }))).toEqual(['no-primary-key', 'money-float']);
+    // Asking for a rule turns it back on.
+    expect(rules(await lint({ rules: ['fk-not-indexed'] }, { lintRules: { 'fk-not-indexed': 'off' } }))).toEqual(['fk-not-indexed']);
+
+    const one = await lint({ limit: 1 });
+    expect(one.data).toMatchObject({ total: 3, truncated: true });
+    expect(one.text).toContain('… 2 more not listed');
+    expect((await call('lint_schema')).text).toBe('Schema Doctor: no problems.');
+    expect((await lint({ rules: ['no-such-rule'] })).text).toContain('Unknown rule "no-such-rule"');
+    expect((await lint({ min_severity: 'fatal' })).isError).toBe(true);
   });
 
   it('get_diagram draws a subset with neighbours, as Mermaid or DBML', async () => {

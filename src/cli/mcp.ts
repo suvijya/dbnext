@@ -12,11 +12,13 @@ import { basename, join, resolve } from 'node:path';
 import { format } from 'node:util';
 import { version } from '../../package.json';
 import { summaryText } from '../core/format';
+import type { RuleId, RuleLevel } from '../core/lint';
 import { LineSplitter, McpServer } from '../core/mcpProtocol';
 import type { SchemaModel } from '../core/model';
 import { NOTES_PATH, emptyNotes, parseNotes, type Notes } from '../core/notes';
 import { DEFAULT_EXCLUDES, globToRegExp, includePatterns } from '../core/scan';
 import { registry } from '../parsers';
+import { workspaceRules } from './lint';
 
 export const MCP_USAGE = `Usage: dbnext mcp [dir] [--no-watch]
 
@@ -174,6 +176,7 @@ export function runMcp(argv: string[], scan: (root: string) => SchemaModel): Pro
 
   let model: SchemaModel | undefined;
   let notes: Notes = emptyNotes();
+  let lintRules: Partial<Record<RuleId, RuleLevel>> = {};
   let watcher: TreeWatcher | undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let closed = false;
@@ -190,12 +193,14 @@ export function runMcp(argv: string[], scan: (root: string) => SchemaModel): Pro
       model: () => model ?? doScan('initial scan'),
       notes: () => notes,
       rescan: () => doScan('rescan requested'),
+      lintRules: () => lintRules,
     },
   });
 
   function doScan(reason: string): SchemaModel {
     const before = model;
     notes = loadNotes(root);
+    lintRules = workspaceRules(root);
     const next = scan(root);
     model = next;
     const files = next.stats.filesParsed;

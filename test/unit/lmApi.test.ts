@@ -3,10 +3,11 @@ import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import type * as vscode from 'vscode';
 import { SCHEMA_TOOL_NAMES, runSchemaTool } from '../../src/core/aiTools';
+import type { RuleId, RuleLevel } from '../../src/core/lint';
 import { PARTICIPANT_ID } from '../../src/extension/chatParticipant';
 import { chatApi, languageModelErrorCode, toolApi, type ChatRequestHandlerLike, type LanguageModelToolLike } from '../../src/extension/lmApi';
 import { registerSchemaTools, schemaTool } from '../../src/extension/lmTools';
-import { shopModel } from './aiFixtures';
+import { modelOf, shopModel } from './aiFixtures';
 
 const shop = shopModel();
 
@@ -91,6 +92,17 @@ describe('language model tools', () => {
     expect(await tool.invoke({ input, toolInvocationToken: undefined }, cancelled)).toBeUndefined();
   });
 
+  it('passes the configured Schema Doctor rule levels to dbnext_lintSchema', async () => {
+    const m = modelOf({ 'db/schema.sql': 'CREATE TABLE logs (message text);' });
+    const run = async (rules?: Partial<Record<RuleId, RuleLevel>>) => {
+      const tool = schemaTool('dbnext_lintSchema', api, { ...env, schema: () => m, lintRules: () => rules });
+      return ((await tool.invoke({ input: {}, toolInvocationToken: undefined }, noToken)) as FakeToolResult).content[0] as FakeTextPart;
+    };
+    expect(await run()).toEqual(new FakeTextPart(runSchemaTool('dbnext_lintSchema', m, {})));
+    expect((await run()).value).toContain('no-primary-key');
+    expect((await run({ 'no-primary-key': 'off' })).value).toBe('Schema Doctor: no problems.');
+  });
+
   it('registers every tool and keeps going when one fails', () => {
     const names: string[] = [];
     const errors: string[] = [];
@@ -106,9 +118,9 @@ describe('language model tools', () => {
       env,
       (name) => errors.push(name),
     );
-    expect(names).toEqual(['dbnext_schemaOverview', 'dbnext_describeTable', 'dbnext_findRelations']);
+    expect(names).toEqual(['dbnext_schemaOverview', 'dbnext_describeTable', 'dbnext_findRelations', 'dbnext_findJoinPath', 'dbnext_deleteImpact', 'dbnext_lintSchema']);
     expect(errors).toEqual(['dbnext_searchSchema']);
-    expect(disposables).toHaveLength(3);
+    expect(disposables).toHaveLength(6);
   });
 });
 
@@ -124,7 +136,7 @@ describe('package.json contributions', () => {
     const [participant] = pkg.contributes.chatParticipants;
     expect(participant).toMatchObject({ id: PARTICIPANT_ID, name: 'dbnext', fullName: 'DBNext', isSticky: false });
     expect(participant.description).toBeTruthy();
-    expect(participant.commands.map((c: { name: string }) => c.name)).toEqual(['sql', 'explain', 'diagram', 'find']);
+    expect(participant.commands.map((c: { name: string }) => c.name)).toEqual(['sql', 'explain', 'diagram', 'find', 'impact', 'lint']);
     for (const c of participant.commands) expect(c.description).toBeTruthy();
   });
 

@@ -8,7 +8,16 @@
 
 import type { SchemaModel } from '../core/model';
 import { qualifiedName } from '../core/format';
-import { DELETE_ACTION_LABELS, impactOf, type DeleteAction, type Impact, type ImpactEdge, type ImpactEffect } from '../core/joinPath';
+import {
+  DELETE_ACTION_LABELS,
+  IMPACT_EFFECT_HINTS as EFFECT_HINTS,
+  IMPACT_EFFECT_LABELS as EFFECT_LABELS,
+  impactOf,
+  type DeleteAction,
+  type Impact,
+  type ImpactEdge,
+  type ImpactEffect,
+} from '../core/joinPath';
 import { button, el } from './dom';
 import { uiIcon } from './icons';
 import { addClass, emptyHighlight, type Highlight } from './modeHighlight';
@@ -18,24 +27,6 @@ export interface ImpactModeCallbacks {
   onFit(entityIds: string[]): void;
   onExit(): void;
 }
-
-const EFFECT_LABELS: Readonly<Record<ImpactEffect, string>> = {
-  cascade: 'Deleted (cascade)',
-  blocked: 'Blocks the delete',
-  'set null': 'Set to NULL',
-  'set default': 'Set to default',
-  unknown: 'No ON DELETE declared',
-  indirect: 'Not reached',
-};
-
-const EFFECT_HINTS: Readonly<Record<ImpactEffect, string>> = {
-  cascade: 'Its referencing rows are deleted too.',
-  blocked: 'RESTRICT / NO ACTION: the delete fails while rows here still reference it.',
-  'set null': 'Its foreign key is set to NULL; the rows stay.',
-  'set default': 'Its foreign key is set to its default; the rows stay.',
-  unknown: 'No ON DELETE is declared in code: the database default (usually NO ACTION) or ORM logic decides.',
-  indirect: 'References it only through rows that survive the delete.',
-};
 
 /** CSS-safe suffix: `set null` → `setnull`. */
 export function slug(v: ImpactEffect | DeleteAction): string {

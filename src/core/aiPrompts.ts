@@ -37,6 +37,7 @@ export function systemPrompt(mode: PromptMode, dialect: SqlDialect, subject?: st
         `Task: write one SQL query in the ${name} dialect that answers the user's request.`,
         `- Quote identifiers the way ${dialect.engine ? dialect.label : 'standard SQL'} requires when they contain upper case, spaces or reserved words; the context shows names exactly as stored.`,
         '- Join tables ONLY with the join conditions listed under "Relations" in the context (and the FK -> markers on columns). Never join on columns that are not listed there.',
+        '- When the context lists "Join paths", follow them: they are the shortest chains of known relations between the tables of the request, with the exact join columns and intermediate tables.',
         '- For a many-to-many relation, join through the join table and its foreign keys as listed.',
         '- If the request cannot be answered with the tables in the context, say what is missing instead of writing a query with invented names.',
         '- Reply with the query in a single ```sql code block, then a short explanation of the tables and joins used and any assumptions (for example about the meaning of a status value).',

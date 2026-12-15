@@ -77,8 +77,8 @@ export function stripJsonc(text: string): string {
   return out;
 }
 
-/** `dbnext.lint.rules` from the workspace settings, if the folder has any. */
-function workspaceRules(root: string): Partial<Record<RuleId, RuleLevel>> {
+/** `dbnext.lint.rules` from the workspace settings, if the folder has any (also used by `dbnext mcp`). */
+export function workspaceRules(root: string): Partial<Record<RuleId, RuleLevel>> {
   try {
     const settings = JSON.parse(stripJsonc(readFileSync(join(root, '.vscode', 'settings.json'), 'utf8'))) as Record<string, unknown>;
     return sanitizeRuleLevels(settings['dbnext.lint.rules']);

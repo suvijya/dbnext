@@ -13,6 +13,7 @@ import { ENGINES, type Column, type Entity, type EngineId, type EnumDef, type Re
 import { columnType, isUncertain, provenanceSummary, qualifiedName, summaryText } from './format';
 import { singularize, words } from './naming';
 import { columnNote, tableNote, type Notes } from './notes';
+import { dialectOf, entityName, joinClause, joinRoute, planJoins } from './schemaQuery';
 
 // ─────────────────────────────────────────────────────────────────────────────────────────────
 // Terms and stems
@@ -588,4 +589,62 @@ export function buildSchemaContext(model: SchemaModel, question: string, options
     compacted,
     omitted: Math.max(0, relevant - entityIds.length),
   };
+}
+
+// ─────────────────────────────────────────────────────────────────────────────────────────────
+// Join paths for SQL requests
+// ─────────────────────────────────────────────────────────────────────────────────────────────
+
+/** Most tables `/sql` plans joins between. */
+const MAX_JOIN_TERMINALS = 4;
+/** A table joins the plan when its direct score is at least this share of the best one. */
+const JOIN_TERMINAL_SHARE = 0.5;
+
+/**
+ * The tables a request is mainly about, for join planning: defined entities that matched the
+ * request directly and score at least {@link JOIN_TERMINAL_SHARE} of the best match, so a column
+ * or a join table that happens to share a word (`product_tags` for "products") does not drag its
+ * table into the join; join tables come in as intermediate steps anyway. Best first.
+ */
+export function joinTerminals(model: Pick<SchemaModel, 'entities' | 'relations' | 'enums'>, question: string, notes?: Notes): string[] {
+  const byId = new Map(model.entities.map((e) => [e.id, e]));
+  const direct = scoreEntities(model, question, notes)
+    .filter((s) => s.direct > 0 && byId.get(s.id) && !byId.get(s.id)!.external)
+    .sort((a, b) => b.direct - a.direct || compareIds(byId, a.id, b.id));
+  if (!direct.length) return [];
+  const floor = direct[0].direct * JOIN_TERMINAL_SHARE;
+  return direct
+    .filter((s, i) => s.direct >= floor && (i === 0 || !byId.get(s.id)!.joinTable))
+    .slice(0, MAX_JOIN_TERMINALS)
+    .map((s) => s.id);
+}
+
+export interface JoinPathsContext {
+  /** SQL comment lines with the join chains, or `''` when the request names fewer than two connected tables. */
+  text: string;
+  /** Every table on the chains (put them in the schema context so the model sees their columns). */
+  tables: string[];
+}
+
+/**
+ * The exact join chains (joinPath.ts, as the map's path mode finds them) between the tables a SQL
+ * request is about, as comment lines appended to the schema context: the model then copies real
+ * join conditions instead of guessing a route between two tables that are several joins apart.
+ */
+export function joinPathsContext(model: SchemaModel, question: string, notes?: Notes): JoinPathsContext {
+  const terminals = joinTerminals(model, question, notes);
+  if (terminals.length < 2 || !sqlDialect(model, terminals).relational) return { text: '', tables: [] };
+  const plan = planJoins(model, terminals, { alternatives: 2 });
+  const names = (ids: readonly string[]) => ids.map((id) => entityName(model, id)).join(', ');
+  if (!plan.joins.length) {
+    return { text: `-- No chain of known relations joins ${names(terminals)}: do not invent a join between them.`, tables: [] };
+  }
+  const dialect = dialectOf(model, terminals);
+  const lines = [`-- Join paths between ${names(plan.tables)} (cheapest first; declared foreign keys preferred; LEFT JOIN where the foreign key is nullable):`];
+  plan.joins.forEach((j, i) => {
+    lines.push(`-- ${i ? `Alternative ${i}` : 'Path'}: ${joinRoute(j, model)}`);
+    for (const line of joinClause(j, model, dialect, true)) lines.push(`--   ${line}`);
+  });
+  if (plan.unreachable.length) lines.push(`-- No known relation connects ${names(plan.unreachable)} to the other tables: do not invent a join.`);
+  return { text: lines.join('\n'), tables: [...new Set(plan.joins.flatMap((j) => j.tables))] };
 }

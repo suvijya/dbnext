@@ -70,6 +70,10 @@ describe('dbnext mcp (stdio server)', () => {
     mkdirSync(join(project, '.dbnext'));
     writeFileSync(join(project, 'db', 'schema.sql'), SHOP_SQL);
     writeFileSync(join(project, '.dbnext', 'notes.json'), JSON.stringify({ version: 1, tables: { orders: 'Archive, never delete.' }, columns: {} }));
+    writeFileSync(join(project, 'db', 'extra.sql'), 'CREATE TABLE logs (message text);\nCREATE TABLE payments (id int PRIMARY KEY, amount float NOT NULL);\n');
+    // Workspace settings (JSONC) configure Schema Doctor for `lint_schema`, as for `dbnext lint`.
+    mkdirSync(join(project, '.vscode'));
+    writeFileSync(join(project, '.vscode', 'settings.json'), '{\n  // money is stored in cents elsewhere\n  "dbnext.lint.rules": { "money-float": "off" },\n}\n');
   });
   afterAll(() => rmSync(dir, { recursive: true, force: true }));
 
@@ -87,7 +91,19 @@ describe('dbnext mcp (stdio server)', () => {
       client.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' })}\n`);
 
       const tools = (await client.request('tools/list')).result?.tools as { name: string }[];
-      expect(tools.map((t) => t.name)).toEqual(['schema_overview', 'list_tables', 'describe_table', 'search_schema', 'get_relations', 'get_diagram', 'rescan']);
+      expect(tools.map((t) => t.name)).toEqual([
+        'schema_overview',
+        'list_tables',
+        'describe_table',
+        'search_schema',
+        'get_relations',
+        'find_join_path',
+        'delete_impact',
+        'lint_schema',
+        'get_diagram',
+        'rescan',
+      ]);
+      expect(initialized.result?.instructions).toContain('find_join_path');
 
       const described = await client.request('tools/call', { name: 'describe_table', arguments: { table: 'orders' } });
       const text = described.result?.content?.[0].text ?? '';
@@ -95,6 +111,17 @@ describe('dbnext mcp (stdio server)', () => {
       expect(text).toContain('user_id int NOT NULL -> users.id');
       expect(text).toContain('Note: Archive, never delete.');
       expect(described.result?.structuredContent).toMatchObject({ id: 'orders', file: 'db/schema.sql', line: 3 });
+
+      const joined = await client.request('tools/call', { name: 'find_join_path', arguments: { tables: ['users', 'products'], dialect: 'sqlite' } });
+      expect(joined.result?.structuredContent).toMatchObject({ dialect: 'sqlite', connected: true, paths: [{ tables: ['users', 'orders', 'order_items', 'products'] }] });
+      expect(joined.result?.content?.[0].text).toContain('SQL (SQLite):');
+
+      const impact = await client.request('tools/call', { name: 'delete_impact', arguments: { table: 'users' } });
+      expect(impact.result?.content?.[0].text).toContain('orders: Deleted (cascade) via orders.user_id -> users.id ON DELETE CASCADE');
+
+      const lint = await client.request('tools/call', { name: 'lint_schema', arguments: {} });
+      expect(lint.result?.content?.[0].text).toContain('no-primary-key: Table logs has no primary key. · db/extra.sql:1');
+      expect(lint.result?.content?.[0].text).not.toContain('money-float');
 
       const resource = await client.request('resources/read', { uri: 'dbnext://tables/users' });
       expect(resource.result?.contents?.[0].text).toContain('email varchar(255) NOT NULL UNIQUE');

@@ -7,6 +7,7 @@
  */
 
 import * as vscode from 'vscode';
+import { sanitizeRuleLevels, type RuleId, type RuleLevel } from '../core/lint';
 import type { SchemaModel, SourceRef } from '../core/model';
 import type { Notes } from '../core/notes';
 import type { MapStatus } from '../core/protocol';
@@ -24,6 +25,11 @@ export interface AiHost {
   error(message: string, error?: unknown): void;
 }
 
+/** `dbnext.lint.rules`, read when a tool or `/lint` runs so setting changes apply at once (as in Schema Doctor). */
+function lintRules(): Partial<Record<RuleId, RuleLevel>> {
+  return sanitizeRuleLevels(vscode.workspace.getConfiguration('dbnext.lint').get('rules'));
+}
+
 /** Registers the chat participant and the tools when this VS Code supports them. */
 export function registerChatFeatures(host: AiHost): vscode.Disposable {
   const disposables: vscode.Disposable[] = [];
@@ -33,6 +39,7 @@ export function registerChatFeatures(host: AiHost): vscode.Disposable {
       schema: () => host.schema(),
       status: () => host.status(),
       notes: () => host.notes(),
+      lintRules,
       location: (ref: SourceRef) => {
         const uri = host.resolveFile(ref.file);
         return uri ? new vscode.Location(uri, new vscode.Position(Math.max(0, Math.floor(ref.line) || 0), 0)) : undefined;
@@ -51,7 +58,7 @@ export function registerChatFeatures(host: AiHost): vscode.Disposable {
   }
   const tools = toolApi(vscode);
   if (tools) {
-    disposables.push(...registerSchemaTools(tools, host, (name, e) => host.error(`Could not register the language model tool ${name}`, e)));
+    disposables.push(...registerSchemaTools(tools, { schema: () => host.schema(), status: () => host.status(), notes: () => host.notes(), lintRules }, (name, e) => host.error(`Could not register the language model tool ${name}`, e)));
   }
   return new vscode.Disposable(() => {
     for (const d of disposables.splice(0)) d.dispose();

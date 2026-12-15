@@ -7,6 +7,7 @@
  */
 
 import { MCP_RESOURCE_TEMPLATES, MCP_TOOLS, ToolError, callTool, findTool, listResources, mcpInstructions, readResource, type McpTool, type McpToolContext, type McpToolResult } from './mcpTools';
+import type { RuleId, RuleLevel } from './lint';
 import type { SchemaModel } from './model';
 import type { Notes } from './notes';
 
@@ -58,6 +59,8 @@ export interface McpHost {
   notes?(): Notes | undefined;
   /** Scans again and returns the new model (the `rescan` tool). */
   rescan?(): SchemaModel | Promise<SchemaModel>;
+  /** Schema Doctor rule levels configured for the project (`dbnext.lint.rules`), for `lint_schema`. */
+  lintRules?(): Partial<Record<RuleId, RuleLevel>> | undefined;
 }
 
 export interface McpServerOptions {
@@ -248,7 +251,7 @@ export class McpServer {
   private async context(): Promise<McpToolContext> {
     const host = this.options.host;
     const model = await host.model();
-    return { model, notes: host.notes?.(), rescan: host.rescan ? () => host.rescan!() : undefined };
+    return { model, notes: host.notes?.(), rescan: host.rescan ? () => host.rescan!() : undefined, lintRules: host.lintRules?.() };
   }
 
   private async callTool(params: Record<string, unknown>): Promise<McpToolResult> {

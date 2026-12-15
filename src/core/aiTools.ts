@@ -1,172 +1,39 @@
 /**
  * Schema lookups for AI chat: the logic behind the language model tools (`dbnext_schemaOverview`,
- * `dbnext_describeTable`, `dbnext_searchSchema`, `dbnext_findRelations`) and the local `/find`
- * and `/explain` lookups of the `@dbnext` chat participant.
+ * `dbnext_describeTable`, `dbnext_searchSchema`, `dbnext_findRelations`, `dbnext_findJoinPath`,
+ * `dbnext_deleteImpact`, `dbnext_lintSchema`) and the local `/explain` lookup of the `@dbnext`
+ * chat participant.
  *
- * Results are compact plain text meant for a language model: real names exactly as resolved,
- * deterministic order, bounded size. Tool inputs come from a model and are validated here.
- * Pure TypeScript: no Node / VS Code APIs.
+ * The data comes from the schema query layer (schemaQuery.ts), shared with the MCP server; this
+ * module renders it as compact plain text meant for a language model: real names exactly as
+ * resolved, deterministic order, bounded size. Tool inputs come from a model and are validated
+ * here. Pure TypeScript: no Node / VS Code APIs.
  */
 
-import { buildSchemaContext, entityRef, nameStems, relationLine, renderEntity, sqlDialect, sqlIdent, type RenderOptions } from './aiContext';
-import { columnType, entityKindLabel, provenanceTextLines, qualifiedName, relationsByEntity, summaryText } from './format';
-import { ENGINES, SOURCE_LABELS, type Column, type Entity, type Relation, type SchemaModel, type SourceRef } from './model';
+import { buildSchemaContext, relationLine, renderEntity, sqlDialect, type RenderOptions } from './aiContext';
+import { entityKindLabel, provenanceTextLines, qualifiedName, summaryText } from './format';
+import { SQL_DIALECTS, impactOf } from './joinPath';
+import type { LintSeverity, RuleId, RuleLevel } from './lint';
+import { ENGINES, SOURCE_LABELS, type Entity, type SchemaModel } from './model';
 import type { Notes } from './notes';
 import type { MapStatus } from './protocol';
-
-// ─────────────────────────────────────────────────────────────────────────────────────────────
-// Finding entities by name
-// ─────────────────────────────────────────────────────────────────────────────────────────────
-
-function lower(s: string): string {
-  return s.toLowerCase();
-}
-
-/** Strips quotes / backticks / brackets and a trailing "table" word: `"Users" table` → `Users`. */
-function cleanName(text: string): string {
-  return text
-    .trim()
-    .replace(/^(the|table|collection|view|model)\s+/i, '')
-    .replace(/\s+(table|collection|view|model)$/i, '')
-    .replace(/["'`[\]]/g, '')
-    .trim();
-}
-
-function stemKey(name: string): string {
-  return nameStems(name).join(' ');
-}
-
-/**
- * Finds an entity by id, qualified name, table name, ORM model name, or a singular / plural /
- * case variant of them (`User`, `users`, `order_item`, `OrderItems`, `billing.invoices`).
- * Defined entities win over external placeholders, then the default schema, then the id order.
- */
-export function findEntity(model: Pick<SchemaModel, 'entities'>, name: string): Entity | undefined {
-  const n = cleanName(name);
-  if (!n) return undefined;
-  const key = lower(n);
-  const rank = (list: Entity[]) =>
-    [...list].sort((a, b) => Number(!!a.external) - Number(!!b.external) || Number(!!a.schema) - Number(!!b.schema) || (a.id < b.id ? -1 : 1))[0];
-  const tests: ((e: Entity) => boolean)[] = [
-    (e) => e.id === key,
-    (e) => lower(qualifiedName(e)) === key,
-    (e) => lower(e.name) === key,
-    (e) => e.modelNames.some((m) => lower(m) === key || lower(m.replace(/^.*[.:\\/]/, '')) === key),
-  ];
-  for (const test of tests) {
-    const hits = model.entities.filter(test);
-    if (hits.length) return rank(hits);
-  }
-  const sk = stemKey(n.replace(/^.*\./, ''));
-  if (!sk) return undefined;
-  const hits = model.entities.filter((e) => stemKey(e.name) === sk || e.modelNames.some((m) => stemKey(m.replace(/^.*[.:\\/]/, '')) === sk));
-  return hits.length ? rank(hits) : undefined;
-}
-
-// ─────────────────────────────────────────────────────────────────────────────────────────────
-// Search
-// ─────────────────────────────────────────────────────────────────────────────────────────────
-
-export interface SearchHit {
-  kind: 'table' | 'column';
-  entityId: string;
-  /** Column name for column hits. */
-  column?: string;
-  /** `users` or `users.email`. */
-  label: string;
-  /** Short description: kind and column count, or column type and keys. */
-  detail: string;
-  source?: SourceRef;
-  score: number;
-}
-
-function textScore(name: string, query: string, stems: readonly string[]): number {
-  const n = lower(name);
-  if (n === query) return 100;
-  if (stems.length && stemKey(name) === stems.join(' ')) return 90;
-  if (n.startsWith(query)) return 70;
-  if (n.includes(query)) return 50;
-  if (stems.length) {
-    const own = nameStems(name);
-    if (stems.every((s) => own.includes(s))) return 40;
-  }
-  return 0;
-}
-
-function columnDetail(c: Column, model: Pick<SchemaModel, 'entities'>): string {
-  const parts = [columnType(c) || 'type unknown'];
-  if (c.primaryKey) parts.push('PK');
-  else if (!c.nullable) parts.push('NOT NULL');
-  if (c.unique && !c.primaryKey) parts.push('UNIQUE');
-  if (c.references) {
-    const target = model.entities.find((e) => e.id === c.references!.entity);
-    parts.push(`FK -> ${target ? qualifiedName(target) : c.references.entity}${c.references.column ? `.${c.references.column}` : ''}${c.references.inferred ? ' (inferred)' : ''}`);
-  }
-  return parts.join(' ');
-}
-
-/**
- * Tables and columns whose name (or ORM model name, or comment) matches `query`: exact name,
- * singular / plural / case variant, prefix, substring, then all-words match. Best first, then by
- * name. Local and instant: used by `/find` and `dbnext_searchSchema`.
- */
-export function searchSchema(model: Pick<SchemaModel, 'entities'>, query: string, limit = 25): SearchHit[] {
-  const q = lower(query.trim().replace(/["'`]/g, ''));
-  if (!q) return [];
-  const qNoSpace = q.replace(/\s+/g, '_');
-  const stems = nameStems(q);
-  const hits: SearchHit[] = [];
-  for (const e of model.entities) {
-    const names = [e.name, qualifiedName(e), ...e.modelNames];
-    let s = Math.max(...names.map((n) => Math.max(textScore(n, q, stems), textScore(n, qNoSpace, stems))));
-    if (!s && e.comment && lower(e.comment).includes(q)) s = 10;
-    if (s) {
-      const kind = entityKindLabel(e);
-      hits.push({
-        kind: 'table',
-        entityId: e.id,
-        label: qualifiedName(e),
-        detail: `${kind}, ${e.columns.length} ${e.columns.length === 1 ? 'column' : 'columns'}${e.modelNames.length ? `, model ${e.modelNames.join(', ')}` : ''}`,
-        source: e.source,
-        score: s + 5, // a table beats one of its columns with the same name
-      });
-    }
-    for (const c of e.columns) {
-      let cs = Math.max(textScore(c.name, q, stems), textScore(c.name, qNoSpace, stems));
-      if (!cs && c.comment && lower(c.comment).includes(q)) cs = 10;
-      if (!cs) continue;
-      hits.push({
-        kind: 'column',
-        entityId: e.id,
-        column: c.name,
-        label: `${qualifiedName(e)}.${c.name}`,
-        detail: columnDetail(c, model),
-        source: c.source ?? e.source,
-        score: cs,
-      });
-    }
-  }
-  hits.sort((a, b) => b.score - a.score || (lower(a.label) < lower(b.label) ? -1 : lower(a.label) > lower(b.label) ? 1 : 0));
-  return hits.slice(0, Math.max(1, limit));
-}
-
-/** Entities with a name close to `name`, for "did you mean" answers. */
-export function suggestEntities(model: Pick<SchemaModel, 'entities'>, name: string, limit = 5): Entity[] {
-  const seen = new Set<string>();
-  const out: Entity[] = [];
-  const add = (id: string) => {
-    if (seen.has(id) || out.length >= limit) return;
-    const e = model.entities.find((x) => x.id === id);
-    if (!e) return;
-    seen.add(id);
-    out.push(e);
-  };
-  for (const h of searchSchema(model, cleanName(name), 50)) add(h.entityId);
-  for (const word of cleanName(name).split(/[^A-Za-z0-9]+/).filter((w) => w.length >= 3)) {
-    for (const h of searchSchema(model, word, 50)) add(h.entityId);
-  }
-  return out;
-}
+import {
+  DEFAULT_MAX_JOINS,
+  columnBrief,
+  dialectOf,
+  entityRelations,
+  impactText,
+  joinPlanText,
+  lintFindings,
+  lintText,
+  lookupEntity,
+  overviewOf,
+  parseDialect,
+  planJoins,
+  searchSchema,
+  suggestEntities,
+  type SchemaMatch,
+} from './schemaQuery';
 
 // ─────────────────────────────────────────────────────────────────────────────────────────────
 // Describe
@@ -174,8 +41,7 @@ export function suggestEntities(model: Pick<SchemaModel, 'entities'>, name: stri
 
 /** Relations of an entity rendered as join conditions, grouped by direction. */
 export function relationLines(model: SchemaModel, entityId: string): string[] {
-  const rels = relationsByEntity(model.relations).get(entityId);
-  if (!rels) return [];
+  const rels = entityRelations(model, entityId);
   const lines: string[] = [];
   const out = rels.outgoing.filter((r) => r.cardinality !== 'many-to-many');
   const m2m = rels.outgoing.filter((r) => r.cardinality === 'many-to-many');
@@ -210,92 +76,6 @@ export function describeEntity(model: SchemaModel, e: Entity, options: RenderOpt
 }
 
 // ─────────────────────────────────────────────────────────────────────────────────────────────
-// Join paths
-// ─────────────────────────────────────────────────────────────────────────────────────────────
-
-/** Longest join chain searched (customers → orders → order_items → products → product_tags → tags is 5). */
-export const MAX_JOIN_HOPS = 6;
-
-export interface JoinStep {
-  relation: Relation;
-  /** Entity already in the path. */
-  from: string;
-  /** Entity this step joins. */
-  to: string;
-}
-
-/**
- * Shortest chain of relations joining `from` to `to` (breadth-first, at most `maxHops` joins).
- * Many-to-many relations are only used when their join table is not part of the model (the join
- * table's own foreign keys are used otherwise, which gives real join columns). Deterministic:
- * relations are visited in id order.
- */
-export function joinPath(model: Pick<SchemaModel, 'entities' | 'relations'>, from: string, to: string, maxHops = MAX_JOIN_HOPS): JoinStep[] | undefined {
-  if (from === to) return [];
-  const ids = new Set(model.entities.map((e) => e.id));
-  const adj = new Map<string, { relation: Relation; other: string }[]>();
-  const add = (a: string, relation: Relation, b: string) => {
-    let list = adj.get(a);
-    if (!list) adj.set(a, (list = []));
-    list.push({ relation, other: b });
-  };
-  const sorted = [...model.relations].sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
-  for (const r of sorted) {
-    if (r.from === r.to) continue;
-    if (r.cardinality === 'many-to-many' && r.through && ids.has(r.through)) continue;
-    add(r.from, r, r.to);
-    add(r.to, r, r.from);
-  }
-  const prev = new Map<string, JoinStep>();
-  const depth = new Map<string, number>([[from, 0]]);
-  const queue = [from];
-  while (queue.length) {
-    const cur = queue.shift()!;
-    const d = depth.get(cur)!;
-    if (cur === to) break;
-    if (d >= maxHops) continue;
-    for (const { relation, other } of adj.get(cur) ?? []) {
-      if (depth.has(other)) continue;
-      depth.set(other, d + 1);
-      prev.set(other, { relation, from: cur, to: other });
-      queue.push(other);
-    }
-  }
-  if (!prev.has(to)) return undefined;
-  const path: JoinStep[] = [];
-  for (let at = to; at !== from; ) {
-    const step = prev.get(at)!;
-    path.unshift(step);
-    at = step.from;
-  }
-  return path;
-}
-
-/** A join path as SQL: `FROM a JOIN b ON …`. Steps whose columns are unknown get a comment instead of a condition. */
-export function joinPathSql(model: Pick<SchemaModel, 'entities'>, from: string, steps: readonly JoinStep[]): string {
-  const byId = new Map(model.entities.map((e) => [e.id, e]));
-  const ref = (id: string) => {
-    const e = byId.get(id);
-    return e ? entityRef(e) : sqlIdent(id);
-  };
-  const lines = [`FROM ${ref(from)}`];
-  for (const s of steps) {
-    const r = s.relation;
-    if (r.cardinality === 'many-to-many') {
-      lines.push(`-- ${ref(s.from)} <-> ${ref(s.to)} is many-to-many via ${r.throughName ? sqlIdent(r.throughName) : 'a join table'} that is not in the scanned schema`);
-      continue;
-    }
-    if (!r.fromColumns.length || r.fromColumns.length !== r.toColumns.length) {
-      lines.push(`JOIN ${ref(s.to)} ON /* join columns unknown: ${ref(r.from)} -> ${ref(r.to)} */`);
-      continue;
-    }
-    const cond = r.fromColumns.map((c, i) => `${ref(r.from)}.${sqlIdent(c)} = ${ref(r.to)}.${sqlIdent(r.toColumns[i])}`).join(' AND ');
-    lines.push(`JOIN ${ref(s.to)} ON ${cond}${r.kind === 'inferred' ? ' -- inferred from naming' : ''}`);
-  }
-  return lines.join('\n');
-}
-
-// ─────────────────────────────────────────────────────────────────────────────────────────────
 // Overview
 // ─────────────────────────────────────────────────────────────────────────────────────────────
 
@@ -312,15 +92,13 @@ export function schemaOverview(model: SchemaModel, budget = 12_000): string {
     const e = byId.get(id);
     return e ? qualifiedName(e) : id;
   };
-  const rels = relationsByEntity(model.relations);
-  const entities = [...model.entities].sort((a, b) => Number(!!a.external) - Number(!!b.external) || (lower(qualifiedName(a)) < lower(qualifiedName(b)) ? -1 : 1));
-  const footer = 'Use dbnext_describeTable for exact columns and dbnext_findRelations for join conditions.';
+  const entities = overviewOf(model).entities;
+  const footer = 'Use dbnext_describeTable for exact columns and dbnext_findJoinPath or dbnext_findRelations for join conditions.';
   let used = lines.join('\n').length + footer.length + 2;
   let shown = 0;
-  for (const e of entities) {
-    const r = rels.get(e.id);
-    const refs = [...new Set((r?.outgoing ?? []).map((x) => (x.from === e.id ? x.to : x.from)))].map(nameOf);
-    const back = [...new Set((r?.incoming ?? []).map((x) => x.from))].map(nameOf);
+  for (const { entity: e, references, referencedBy } of entities) {
+    const refs = references.map(nameOf);
+    const back = referencedBy.map(nameOf);
     const kind = entityKindLabel(e);
     let line = `- ${qualifiedName(e)}${kind === 'table' ? '' : ` [${kind}]`}, ${e.columns.length} cols`;
     if (refs.length) line += `; -> ${refs.slice(0, 8).join(', ')}${refs.length > 8 ? ', …' : ''}`;
@@ -352,7 +130,15 @@ export function schemaOverview(model: SchemaModel, budget = 12_000): string {
 // Language model tools
 // ─────────────────────────────────────────────────────────────────────────────────────────────
 
-export const SCHEMA_TOOL_NAMES = ['dbnext_schemaOverview', 'dbnext_describeTable', 'dbnext_searchSchema', 'dbnext_findRelations'] as const;
+export const SCHEMA_TOOL_NAMES = [
+  'dbnext_schemaOverview',
+  'dbnext_describeTable',
+  'dbnext_searchSchema',
+  'dbnext_findRelations',
+  'dbnext_findJoinPath',
+  'dbnext_deleteImpact',
+  'dbnext_lintSchema',
+] as const;
 export type SchemaToolName = (typeof SCHEMA_TOOL_NAMES)[number];
 
 export interface ToolContext {
@@ -360,9 +146,14 @@ export interface ToolContext {
   status?: MapStatus;
   /** Maximum result length in characters. Default 16 000. */
   budget?: number;
+  /** Schema Doctor rule levels from the `dbnext.lint.rules` setting. */
+  lintRules?: Partial<Record<RuleId, RuleLevel>>;
 }
 
 const MAX_TABLES_PER_CALL = 10;
+/** Dependents listed by `dbnext_deleteImpact` and findings by `dbnext_lintSchema` before "… more". */
+const MAX_IMPACT_TABLES = 60;
+const MAX_FINDINGS = 40;
 
 function record(input: unknown): Record<string, unknown> {
   return input && typeof input === 'object' && !Array.isArray(input) ? (input as Record<string, unknown>) : {};
@@ -372,9 +163,9 @@ function str(value: unknown, max = 500): string | undefined {
   return typeof value === 'string' && value.trim() ? value.trim().slice(0, max) : undefined;
 }
 
-/** Table names from `{ tables: [...] }`, also accepting `{ table: "x" }` and a comma-separated string. */
+/** Table names from `{ tables: [...] }`, also accepting `{ table: "x" }`, `{ from, to }` and a comma-separated string. */
 function tableNames(input: Record<string, unknown>): string[] {
-  const raw: unknown[] = Array.isArray(input.tables) ? input.tables : [input.tables, input.table, input.name];
+  const raw: unknown[] = Array.isArray(input.tables) ? input.tables : [input.tables, input.table, input.name, input.from, input.to];
   const out: string[] = [];
   for (const v of raw) {
     const s = str(v);
@@ -395,11 +186,45 @@ function notFound(model: SchemaModel, name: string): string {
   return `No table, collection or model named "${name}" exists in the schema DBNext found.${s.length ? ` Similar names: ${s.join(', ')}.` : ' Use dbnext_searchSchema or dbnext_schemaOverview to see what exists.'}`;
 }
 
+/** The entities a name refers to (several when it is ambiguous), or the "not found" text. */
+function resolve(model: SchemaModel, name: string): Entity[] | string {
+  const found = lookupEntity(model, name);
+  return found.candidates.length ? found.candidates : notFound(model, name);
+}
+
+/** One entity, or an explanation: unknown, or ambiguous with the names to use instead. */
+function resolveOne(model: SchemaModel, name: string): Entity | string {
+  const found = resolve(model, name);
+  if (typeof found === 'string' || found.length === 1) return typeof found === 'string' ? found : found[0];
+  return `"${name}" is ambiguous: ${found.map((e) => qualifiedName(e)).join(', ')}. Use the qualified name.`;
+}
+
 function clip(text: string, budget: number): string {
   if (text.length <= budget) return text;
   const cut = text.lastIndexOf('\n', budget - 60);
   return `${text.slice(0, cut > 0 ? cut : budget - 60)}\n… (truncated; ask for fewer tables)`;
 }
+
+/** `- products.sku: varchar(32) NOT NULL UNIQUE; db/schema.sql:19`. */
+function matchLine(model: SchemaModel, m: SchemaMatch): string {
+  let label = m.name;
+  let detail: string;
+  if (m.column) {
+    label = `${m.table}.${m.name}`;
+    detail = columnBrief(model, m.column);
+  } else if (m.entity) {
+    const e = m.entity;
+    detail = `${entityKindLabel(e)}, ${e.columns.length} ${e.columns.length === 1 ? 'column' : 'columns'}${e.modelNames.length ? `, model ${e.modelNames.join(', ')}` : ''}`;
+  } else if (m.kind === 'enum value') {
+    label = m.table ?? m.name;
+    detail = `enum value '${m.name}'`;
+  } else {
+    detail = `enum (${(m.enumDef?.values ?? []).slice(0, 12).join(', ')}${(m.enumDef?.values.length ?? 0) > 12 ? ', …' : ''})`;
+  }
+  return `- ${label}: ${detail}${m.ref ? `; ${m.ref.file}:${m.ref.line + 1}` : ''}`;
+}
+
+const SEVERITIES: readonly LintSeverity[] = ['error', 'warning', 'info'];
 
 /** One-line message shown while a tool runs (`prepareInvocation`). */
 export function toolInvocationMessage(name: SchemaToolName, input: unknown): string {
@@ -417,6 +242,16 @@ export function toolInvocationMessage(name: SchemaToolName, input: unknown): str
       const from = str(i.table, 80) ?? str(i.from, 80);
       const to = str(i.to, 80);
       return to ? `Finding how ${from ?? '?'} joins ${to}` : `Finding the relations of ${from ?? 'a table'}`;
+    }
+    case 'dbnext_findJoinPath': {
+      const t = tableNames(i);
+      return t.length ? `Finding how to join ${t.join(', ')}` : 'Finding how to join database tables';
+    }
+    case 'dbnext_deleteImpact':
+      return `Checking what deleting a row of ${str(i.table, 80) ?? 'a table'} affects`;
+    case 'dbnext_lintSchema': {
+      const table = str(i.table, 80);
+      return table ? `Checking ${table} for schema design problems` : 'Checking the schema for design problems';
     }
   }
 }
@@ -442,8 +277,10 @@ export function runSchemaTool(name: SchemaToolName, model: SchemaModel | undefin
       const names = tableNames(i);
       if (!names.length) return 'Pass the table names to describe in "tables", e.g. {"tables": ["users"]}.';
       const parts = names.map((n) => {
-        const e = findEntity(model, n);
-        return e ? describeEntity(model, e, render) : notFound(model, n);
+        const found = resolve(model, n);
+        if (typeof found === 'string') return found;
+        const head = found.length > 1 ? `"${n}" matches ${found.length} entities; all are described.\n` : '';
+        return head + found.map((e) => describeEntity(model, e, render)).join('\n\n');
       });
       return clip(parts.join('\n\n'), budget);
     }
@@ -451,41 +288,66 @@ export function runSchemaTool(name: SchemaToolName, model: SchemaModel | undefin
       const query = str(i.query, 200);
       if (!query) return 'Pass the text to search for in "query", e.g. {"query": "email"}.';
       const limit = typeof i.limit === 'number' && Number.isFinite(i.limit) ? Math.min(100, Math.max(1, Math.floor(i.limit))) : 25;
-      const hits = searchSchema(model, query, limit);
+      const hits = searchSchema(model, query, { notes: context.notes }).slice(0, limit);
       if (!hits.length) {
         return `Nothing in the schema matches "${query}". ${model.entities.length} entities exist; use dbnext_schemaOverview to list them.`;
       }
       const lines = [`${hits.length} match${hits.length === 1 ? '' : 'es'} for "${query}" (table or table.column: details; defined in):`];
-      for (const h of hits) lines.push(`- ${h.label}: ${h.detail}${h.source ? `; ${h.source.file}:${h.source.line + 1}` : ''}`);
+      for (const h of hits) lines.push(matchLine(model, h));
       return clip(lines.join('\n'), budget);
     }
     case 'dbnext_findRelations': {
       const fromName = str(i.table) ?? str(i.from);
       if (!fromName) return 'Pass the table in "table" (and optionally a second table in "to" to get the join path).';
-      const from = findEntity(model, fromName);
-      if (!from) return notFound(model, fromName);
+      const from = resolveOne(model, fromName);
+      if (typeof from === 'string') return from;
       const toName = str(i.to);
       if (!toName) {
         const lines = relationLines(model, from.id);
         return lines.length ? clip([`Relations of ${qualifiedName(from)}:`, ...lines].join('\n'), budget) : `${qualifiedName(from)} has no known relations.`;
       }
-      const to = findEntity(model, toName);
-      if (!to) return notFound(model, toName);
-      const path = joinPath(model, from.id, to.id);
-      if (!path) return `No chain of known relations (up to ${MAX_JOIN_HOPS} joins) connects ${qualifiedName(from)} and ${qualifiedName(to)}. Do not invent a join; ask the user how they are related.`;
-      if (!path.length) {
+      const to = resolveOne(model, toName);
+      if (typeof to === 'string') return to;
+      if (to.id === from.id) {
         const self = model.relations.filter((r) => r.from === from.id && r.to === from.id);
         return self.length ? [`${qualifiedName(from)} references itself:`, ...self.map((r) => `  ${relationLine(model, r)}`)].join('\n') : `${qualifiedName(from)} and ${qualifiedName(to)} are the same table.`;
       }
-      const inferred = path.some((s) => s.relation.kind === 'inferred');
-      const lines = [
-        `${qualifiedName(from)} joins ${qualifiedName(to)} in ${path.length} step${path.length === 1 ? '' : 's'}:`,
-        joinPathSql(model, from.id, path),
-        'Relations used:',
-        ...path.map((s) => `  ${relationLine(model, s.relation)}`),
-      ];
-      if (inferred) lines.push('Some relations were inferred from column naming, not declared: verify them.');
-      return clip(lines.join('\n'), budget);
+      const plan = planJoins(model, [from.id, to.id], { maxJoins: DEFAULT_MAX_JOINS });
+      return clip(joinPlanText(model, plan, { dialect: dialectOf(model, plan.tables), maxJoins: DEFAULT_MAX_JOINS }), budget);
+    }
+    case 'dbnext_findJoinPath': {
+      const names = tableNames(i);
+      if (names.length < 2) return 'Pass two or more tables in "tables", e.g. {"tables": ["customers", "products"]}.';
+      const ids: string[] = [];
+      for (const n of names) {
+        const e = resolveOne(model, n);
+        if (typeof e === 'string') return e;
+        if (!ids.includes(e.id)) ids.push(e.id);
+      }
+      if (ids.length < 2) return `${names.join(' and ')} are the same table: pass two or more different tables.`;
+      const requested = str(i.dialect, 40);
+      const dialect = requested ? parseDialect(requested) : dialectOf(model, ids);
+      if (!dialect) return `Unknown SQL dialect "${requested}". Use one of: ${SQL_DIALECTS.map((d) => d.id).join(', ')}.`;
+      const inferred = i.includeInferred !== false;
+      const plan = planJoins(model, ids, { inferred });
+      return clip(joinPlanText(model, plan, { dialect, select: true, noInferred: !inferred }), budget);
+    }
+    case 'dbnext_deleteImpact': {
+      const tableName = tableNames(i)[0];
+      if (!tableName) return 'Pass the table whose rows would be deleted in "table", e.g. {"table": "customers"}.';
+      const e = resolveOne(model, tableName);
+      if (typeof e === 'string') return e;
+      return clip(impactText(model, impactOf(model, e.id), MAX_IMPACT_TABLES), budget);
+    }
+    case 'dbnext_lintSchema': {
+      const tableName = str(i.table);
+      const e = tableName ? resolveOne(model, tableName) : undefined;
+      if (typeof e === 'string') return e;
+      const min = str(i.minSeverity, 20)?.toLowerCase();
+      const minSeverity = SEVERITIES.find((s) => s === min);
+      if (min && !minSeverity) return `"minSeverity" must be error, warning or info.`;
+      const findings = lintFindings(model, { entityId: e?.id, minSeverity, rules: context.lintRules });
+      return clip(lintText(findings, { limit: MAX_FINDINGS, scope: e && qualifiedName(e) }), budget);
     }
   }
 }

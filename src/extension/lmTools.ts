@@ -7,6 +7,7 @@
 
 import type * as vscode from 'vscode';
 import { SCHEMA_TOOL_NAMES, runSchemaTool, toolInvocationMessage, type SchemaToolName } from '../core/aiTools';
+import type { RuleId, RuleLevel } from '../core/lint';
 import type { SchemaModel } from '../core/model';
 import type { Notes } from '../core/notes';
 import type { MapStatus } from '../core/protocol';
@@ -16,6 +17,8 @@ export interface ToolEnv {
   schema(): SchemaModel | undefined;
   status(): MapStatus;
   notes(): Notes | undefined;
+  /** Schema Doctor rule levels (`dbnext.lint.rules`) for `dbnext_lintSchema`; the defaults when absent. */
+  lintRules?(): Partial<Record<RuleId, RuleLevel>> | undefined;
 }
 
 /** The tool object registered for `name`. */
@@ -24,7 +27,7 @@ export function schemaTool(name: SchemaToolName, api: Pick<ToolApi, 'textResult'
     prepareInvocation: (options) => ({ invocationMessage: toolInvocationMessage(name, options.input) }),
     invoke: (options, token) => {
       if (token.isCancellationRequested) return undefined;
-      return api.textResult(runSchemaTool(name, env.schema(), options.input, { notes: env.notes(), status: env.status() }));
+      return api.textResult(runSchemaTool(name, env.schema(), options.input, { notes: env.notes(), status: env.status(), lintRules: env.lintRules?.() }));
     },
   };
 }

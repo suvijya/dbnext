@@ -80,3 +80,21 @@ describe('search', () => {
     expect(ids).toContain('users');
   });
 });
+
+describe('name variants', () => {
+  const items = buildSearchItems([entity('person', 'person', ['id']), entity('user', 'user', ['id']), entity('products', 'products', ['id'])]);
+
+  it('finds tables by singular / plural variant and with a typo, below real substring hits', () => {
+    expect(search(items, 'people').map((h) => h.item.label)).toEqual(['person']);
+    expect(search(items, 'users').map((h) => h.item.label)).toEqual(['user']);
+    expect(search(items, 'prodicts').map((h) => h.item.label)).toEqual(['products']);
+    const variant = search(items, 'users')[0];
+    expect(variant.ranges).toEqual([]);
+    expect(variant.score).toBeLessThan(scoreItem(items.find((i) => i.label === 'products')!, 'prod')!.score);
+  });
+
+  it('does not match columns or unrelated names by variant', () => {
+    expect(search(items, 'people').some((h) => h.item.kind === 'column')).toBe(false);
+    expect(search(items, 'zzz')).toEqual([]);
+  });
+});
