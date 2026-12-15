@@ -59,6 +59,65 @@ describe('index predicates and methods', () => {
   });
 });
 
+describe('partial indexes from several sources', () => {
+  const parseAs = (parser: SchemaParser, kind: SourceKind, path: string, text: string): FileResult => ({ file: path, kind, result: parser.parse({ path, text }) });
+  const migration = [
+    'class CreateUsers < ActiveRecord::Migration[7.1]',
+    '  def change',
+    '    create_table :users do |t|',
+    '      t.string :email, null: false',
+    '      t.datetime :deleted_at',
+    '    end',
+    '    add_index :users, :email, unique: true, where: "deleted_at IS NULL"',
+    '  end',
+    'end',
+  ].join('\n');
+
+  it('merges a migration index into the dumped one whose predicate only differs in spelling', () => {
+    const r = resolveSchema([
+      parseAs(sqlParser, 'sql', 'db/structure.sql', [
+        'CREATE TABLE public.users (id bigint NOT NULL, email character varying NOT NULL, deleted_at timestamp(6) without time zone);',
+        'CREATE UNIQUE INDEX index_users_on_email ON public.users USING btree (email) WHERE (deleted_at IS NULL);',
+      ].join('\n')),
+      parseAs(railsParser, 'rails', 'db/migrate/20240101000000_create_users.rb', migration),
+    ]);
+    expect(r.entities[0].indexes.map((i) => [i.name, i.columns, i.unique, i.where])).toEqual([['index_users_on_email', ['email'], true, '(deleted_at IS NULL)']]);
+  });
+
+  it('merges replayed indexes into the named one and keeps different predicates apart', () => {
+    const r = resolve(sqlParser, 'sql', {
+      'db/migrations/001.sql': [
+        'CREATE TABLE users (id int PRIMARY KEY, email text, deleted_at timestamptz, status text);',
+        'CREATE UNIQUE INDEX users_email_live ON users (email) WHERE ((deleted_at IS NULL) AND ((status)::text = \'active\'::text));',
+      ].join('\n'),
+      'db/migrations/002.sql': [
+        "CREATE UNIQUE INDEX ON users (email) WHERE deleted_at IS NULL AND status = 'active';",
+        'CREATE UNIQUE INDEX ON users (email) WHERE deleted_at IS NOT NULL;',
+      ].join('\n'),
+    });
+    expect(r.entities[0].indexes.map((i) => [i.name ?? null, i.where])).toEqual([
+      ['users_email_live', "((deleted_at IS NULL) AND ((status)::text = 'active'::text))"],
+      [null, 'deleted_at IS NOT NULL'],
+    ]);
+  });
+
+  it('names the definition\'s unnamed index after the matching index of the migration history', () => {
+    const r = resolveSchema([
+      parseAs(railsParser, 'rails', 'db/schema.rb', [
+        'ActiveRecord::Schema[7.1].define(version: 1) do',
+        '  create_table "users", force: :cascade do |t|',
+        '    t.string "email", null: false',
+        '    t.datetime "deleted_at"',
+        '    t.index ["email"], unique: true, where: "(deleted_at IS NULL)"',
+        '  end',
+        'end',
+      ].join('\n')),
+      parseAs(sqlParser, 'sql', 'db/migrations/001.sql', 'CREATE TABLE users (id int, email text, deleted_at timestamp);\nCREATE UNIQUE INDEX users_email_key ON users (email) WHERE deleted_at IS NULL;'),
+    ]);
+    expect(r.entities[0].indexes.map((i) => [i.name, i.where])).toEqual([['users_email_key', '(deleted_at IS NULL)']]);
+  });
+});
+
 describe('Rails composite primary keys', () => {
   it('uses the primary_key: columns instead of an implicit id', () => {
     const r = resolve(railsParser, 'rails', {

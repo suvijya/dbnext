@@ -123,6 +123,50 @@ describe('django parse', () => {
   });
 });
 
+describe('django Meta.indexes / constraints fields', () => {
+  const MODELS = `from django.db import models
+from django.db.models import F, Q
+from django.db.models.functions import Lower
+
+class Product(models.Model):
+    name = models.CharField(max_length=100)
+    title = models.CharField(max_length=100)
+    quantity = models.IntegerField()
+    category = models.ForeignKey("Category", on_delete=models.CASCADE)
+
+    class Meta:
+        ordering = ["-quantity"]
+        indexes = [
+            models.Index(fields=["category", "-quantity"], name="cq_idx"),
+            models.Index(F("title").desc(), "name", name="tn_idx"),
+            models.Index(Lower("title").desc(), name="lower_title_idx"),
+            models.Index(Lower("title"), "quantity", name="lower_title_qty_idx"),
+        ]
+        constraints = [
+            models.UniqueConstraint(fields=["name", "category"], name="uniq_name_cat"),
+            models.UniqueConstraint(Lower("name"), "category", name="uniq_lower_name_cat"),
+            models.CheckConstraint(check=Q(quantity__gte=0), name="qty_pos"),
+        ]
+`;
+
+  it('drops the descending "-" prefix, reads F() expressions and leaves other expressions out', () => {
+    const p = parse('shop/models.py', MODELS).entities[0];
+    expect(p.indexes!.map((i) => [i.name, i.columns, i.unique])).toEqual([
+      ['cq_idx', ['category_id', 'quantity'], false],
+      ['tn_idx', ['title', 'name'], false],
+      ['lower_title_qty_idx', ['quantity'], false],
+      ['uniq_name_cat', ['name', 'category_id'], true],
+      // `uniq_lower_name_cat` is skipped: UNIQUE (lower(name), category) does not make category unique.
+    ]);
+  });
+
+  it('keeps the index in the resolved model', () => {
+    const r = resolveSchema([{ file: 'shop/models.py', kind: 'django', result: parse('shop/models.py', MODELS) }]);
+    const p = r.entities.find((e) => e.name === 'shop_product')!;
+    expect(p.indexes.find((i) => i.name === 'cq_idx')?.columns).toEqual(['category_id', 'quantity']);
+  });
+});
+
 describe('django end-to-end', () => {
   it('produces the entities, columns and relations a user expects', () => {
     const r = resolveSchema([{ file: 'blog/models.py', kind: 'django', result: parse('blog/models.py', BLOG) }]);

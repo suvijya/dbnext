@@ -5,6 +5,7 @@ import {
   boolValue,
   cleanComment,
   lineOf,
+  normalizePredicate,
   numberValue,
   splitQualified,
   stringValue,
@@ -196,6 +197,24 @@ describe('Code views per language', () => {
     expect(c.masked).not.toContain('multi');
     expect(c.closing(src.indexOf('{'))).toBe(-1);
   });
+
+  it('dart / swift / kotlin: deeply nested interpolated strings do not overflow the stack', () => {
+    for (const [lang, head, open] of [
+      ['dart', "var a = '", "${'"],
+      ['dart', 'var a = """', '${"""'],
+      ['swift', 'let a = "', '\\("'],
+      ['kotlin', 'val a = "', '${"'],
+    ] as const) {
+      const src = head + open.repeat(20000) + '\nvar after = 1;';
+      const c = new Code(src, lang);
+      expect(() => c.masked).not.toThrow();
+      expect(c.masked.length).toBe(src.length);
+    }
+    // Balanced deep nesting still ends where it should.
+    const depth = 5000;
+    const src = "var a = '" + "${'".repeat(depth) + "x" + "'}".repeat(depth) + "'; var b = 2;";
+    expect(code(src, 'dart').masked).toContain('var b = 2;');
+  });
 });
 
 describe('Code structure helpers', () => {
@@ -345,6 +364,32 @@ describe('Code structure helpers', () => {
     expect(c.isCode(3)).toBe(false);
     expect(c.isCode(2)).toBe(true);
     expect(c.inComment(8)).toBe(true);
+  });
+});
+
+describe('normalizePredicate', () => {
+  it('gives one key to the spellings of the same predicate', () => {
+    const key = normalizePredicate('deleted_at IS NULL');
+    for (const p of ['(deleted_at IS NULL)', '((deleted_at  is  null))', '"deleted_at" IS NULL', '`deleted_at` IS NULL', '[deleted_at] is null', ' ( Deleted_At IS NULL ) ']) {
+      expect(normalizePredicate(p)).toBe(key);
+    }
+    expect(normalizePredicate("((status)::text = 'active'::text)")).toBe(normalizePredicate("status = 'active'"));
+    expect(normalizePredicate("(kind)::character varying(20) <> 'x'::character varying")).toBe(normalizePredicate("kind != 'x'"));
+    expect(normalizePredicate('(a > 1) AND (b < 2)')).toBe(normalizePredicate('a > 1 AND b < 2'));
+    expect(normalizePredicate(undefined)).toBe('');
+  });
+
+  it('keeps what changes the meaning: literals, operators, calls, grouping', () => {
+    expect(normalizePredicate("status = 'Active'")).not.toBe(normalizePredicate("status = 'active'"));
+    expect(normalizePredicate('"Status" = 1')).not.toBe(normalizePredicate('status = 1'));
+    expect(normalizePredicate('deleted_at IS NOT NULL')).not.toBe(normalizePredicate('deleted_at IS NULL'));
+    expect(normalizePredicate('(a OR b) AND c')).not.toBe(normalizePredicate('a OR (b AND c)'));
+    expect(normalizePredicate('lower(email) IS NOT NULL')).toBe('lower ( email ) is not null');
+    expect(normalizePredicate("note = 'a  b'")).toBe("note = 'a  b'");
+    expect(() => normalizePredicate("'unterminated ( [x")).not.toThrow();
+    const t0 = Date.now();
+    for (const p of ['('.repeat(999) + 'a' + ')'.repeat(999), '('.repeat(1999), '(a) and '.repeat(240), 'x'.repeat(100_000)]) normalizePredicate(p);
+    expect(Date.now() - t0).toBeLessThan(2000);
   });
 });
 

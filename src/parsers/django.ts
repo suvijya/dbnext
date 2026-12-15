@@ -312,7 +312,7 @@ function parseMeta(code: Code, classes: readonly PyClass[], c: PyClass): Meta {
       const want = mem.name === 'indexes' ? ['Index'] : ['UniqueConstraint'];
       for (const call of findCalls(code, mem.valueStart, mem.end, want)) {
         const a = code.args(call.open);
-        const cols = quotedList(namedText(a, 'fields') ?? positionalText(a, 0) ?? '');
+        const cols = indexFields(a, unique);
         if (!cols.length) continue;
         const ix: IndexDef = { columns: cols, unique };
         const ixName = namedString(a, 'name');
@@ -322,6 +322,28 @@ function parseMeta(code: Code, classes: readonly PyClass[], c: PyClass): Meta {
     }
   }
   return meta;
+}
+
+/**
+ * Field names of `Index(fields=["a", "-b"])` / `UniqueConstraint(fields=[…])`, or of the expression
+ * form `Index(F("a").desc(), "b")`. The `-` (descending) prefix is dropped: the model has no sort
+ * order. Other expressions (`Lower("title")`) are not columns: they are left out, as the SQL parser
+ * does with expression indexes, and a unique constraint with one is skipped (`UNIQUE (lower(a), b)`
+ * does not make `b` unique).
+ */
+function indexFields(a: ReturnType<Code['args']>, unique: boolean): string[] {
+  const fields = namedText(a, 'fields');
+  const strip = (f: string) => f.replace(/^-/, '');
+  if (fields !== undefined) return quotedList(fields).map(strip).filter(Boolean);
+  const out: string[] = [];
+  for (const sp of a.positional) {
+    const s = stringValue(sp.text);
+    const f = /^(?:models\s*\.\s*)?F\s*\(\s*(?:"([^"]+)"|'([^']+)')\s*\)(?:\s*\.\s*(?:asc|desc)\s*\([^()]*\))?$/.exec(sp.text.trim());
+    if (s !== undefined) out.push(strip(s));
+    else if (f) out.push(f[1] ?? f[2]);
+    else if (unique) return [];
+  }
+  return out.filter(Boolean);
 }
 
 function parseUniqueTogether(code: Code, mem: PyMember): string[][] {

@@ -17,12 +17,12 @@
  * files that extend them inherit their columns through the resolver.
  *
  * `piccolo_conf.py` files only contribute the database engine (`PostgresEngine`, `SQLiteEngine`,
- * `CockroachEngine`).
+ * `CockroachEngine`). Auto-migration files are skipped (see {@link isMigration}).
  */
 
 import type { Column, EngineId, EntityRef, IndexDef, ParseResult, RawEntity, RawRelation, SourceFile } from '../core/model';
 import { emptyResult } from '../core/model';
-import { column, type SchemaParser, sourceRef } from '../core/parser';
+import { column, pathSegments, type SchemaParser, sourceRef } from '../core/parser';
 import { defaultTableName } from '../core/naming';
 import type { Args } from '../core/text';
 import { Code, stringValue } from '../core/text';
@@ -57,6 +57,7 @@ export const piccoloParser: SchemaParser = {
     const t = file.text;
     if (!t.includes('piccolo')) return false;
     if (!/^\s*(?:from\s+piccolo[.\s]|import\s+piccolo\b)/m.test(t)) return false;
+    if (isMigration(file)) return false;
     return (
       /\(\s*(?:[\w.]+\s*,\s*)*(?:[\w.]*\.)?Table\b/.test(t) ||
       /\b(?:PostgresEngine|SQLiteEngine|CockroachEngine)\s*\(/.test(t) ||
@@ -65,6 +66,16 @@ export const piccoloParser: SchemaParser = {
   },
   parse,
 };
+
+/**
+ * Piccolo auto-migrations (`piccolo_migrations/*.py`, or any module using `MigrationManager`) hold
+ * `class Manager(Table, tablename="manager"): pass` stubs for the tables they reference, including
+ * ones dropped or renamed since: they are not the current schema.
+ */
+function isMigration(file: SourceFile): boolean {
+  if (pathSegments(file.path.replace(/\\/g, '/')).includes('piccolo_migrations')) return true;
+  return /^\s*(?:from\s+piccolo\.apps\.migrations[\w.]*\s+import\b[^\n]*\bMigrationManager\b|import\s+piccolo\.apps\.migrations\b)/m.test(file.text);
+}
 
 interface Field {
   name: string;
@@ -75,6 +86,7 @@ interface Field {
 
 function parse(file: SourceFile): ParseResult {
   const res = emptyResult('definition');
+  if (isMigration(file)) return res;
   const code = new Code(file.text, 'python');
   engineHints(code, res);
 

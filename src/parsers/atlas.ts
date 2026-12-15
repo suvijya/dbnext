@@ -15,6 +15,11 @@
  * `detect` only claims Atlas schema files: a `table` / `view` block with Atlas attributes, or a
  * `schema` block next to an `enum` block. Terraform, Terragrunt, Nomad, Packer and `atlas.hcl`
  * project files are rejected. The file-name hint (`.pg.hcl` → PostgreSQL…) gives the engine.
+ *
+ * In MySQL / MariaDB a `schema` is the database itself: when a file only uses one (and is a MySQL
+ * file by its name hint, or by a `charset` / `collate` attribute on its schema block), its tables
+ * are left unqualified, as Atlas' own migrations and the ORMs write them. An unqualified reference
+ * (`table.users`) means the `users` table of the referencing table's schema when there is one.
  */
 
 import type { Column, EngineId, IndexDef, ParseResult, RawEntity, RawRelation, SourceFile } from '../core/model';
@@ -315,6 +320,19 @@ function columnList(toks: Tok[] | undefined): string[] {
 // Atlas mapping
 // ─────────────────────────────────────────────────────────────────────────────────────────────
 
+interface Ctx {
+  file: SourceFile;
+  result: ParseResult;
+  engine: EngineId | undefined;
+  /** MySQL / MariaDB: the one schema (database) of the file, which tables are not qualified with. */
+  implicitSchema?: string;
+  /** Schemas of the file's tables, by lower-cased table name (`undefined` = unqualified). */
+  tables: Map<string, (string | undefined)[]>;
+}
+
+const isTableBlock = (b: Block) => (b.type === 'table' || b.type === 'view' || b.type === 'materialized') && b.labels.length > 0;
+const lower = (s: string | undefined) => (s ?? '').toLowerCase();
+
 function parse(file: SourceFile): ParseResult {
   const result = emptyResult('definition');
   if (!file.text) return result;
@@ -323,14 +341,35 @@ function parse(file: SourceFile): ParseResult {
 
   const suffix = /\.([a-z]{2})\.hcl$/i.exec(file.path)?.[1].toLowerCase();
   const engine = suffix ? SUFFIX_ENGINES[suffix] : undefined;
+  const ctx: Ctx = { file, result, engine, tables: new Map() };
+
+  // MySQL / MariaDB: `schema "app"` is the database the migrations run in, not a qualifier.
+  const schemaBlocks = root.blocks.filter((b) => b.type === 'schema' && b.labels.length);
+  const mysqlTell = schemaBlocks.some((b) => b.attrs.has('charset') || b.attrs.has('collate'));
+  if (engine === 'mysql' || engine === 'mariadb' || (!engine && mysqlTell)) {
+    const used = new Map<string, string>();
+    for (const b of schemaBlocks) used.set(lower(b.labels[0]), b.labels[0]);
+    for (const b of root.blocks) {
+      const s = isTableBlock(b) || b.type === 'enum' ? schemaOf(b) : undefined;
+      if (s) used.set(lower(s), s);
+    }
+    if (used.size === 1) ctx.implicitSchema = [...used.values()][0];
+  }
+  for (const b of root.blocks) {
+    if (!isTableBlock(b)) continue;
+    const key = lower(b.labels[b.labels.length - 1]);
+    const list = ctx.tables.get(key) ?? [];
+    list.push(qualify(ctx, schemaOf(b)));
+    ctx.tables.set(key, list);
+  }
 
   for (const b of root.blocks) {
-    if ((b.type === 'table' || b.type === 'view' || b.type === 'materialized') && b.labels.length) {
-      readTable(file, result, b, engine);
+    if (isTableBlock(b)) {
+      readTable(ctx, b);
     } else if (b.type === 'enum' && b.labels.length) {
       const values = listItems(b.attrs.get('values')?.toks ?? []).map(str).filter((v): v is string => v !== undefined);
       if (!values.length) continue;
-      const schema = schemaOf(b);
+      const schema = qualify(ctx, schemaOf(b));
       result.enums.push({ name: b.labels[b.labels.length - 1], values, source: sourceRef(file, b.line), ...(schema ? { schema } : {}) });
     }
   }
@@ -347,9 +386,15 @@ function schemaOf(b: Block): string | undefined {
   return b.labels.length > 1 ? b.labels[0] : undefined;
 }
 
-function readTable(file: SourceFile, result: ParseResult, b: Block, engine: EngineId | undefined): void {
+/** The schema as entities carry it: `undefined` for the implicit MySQL database. */
+function qualify(ctx: Ctx, schema: string | undefined): string | undefined {
+  return schema && ctx.implicitSchema && lower(schema) === lower(ctx.implicitSchema) ? undefined : schema;
+}
+
+function readTable(ctx: Ctx, b: Block): void {
+  const { file, result, engine } = ctx;
   const name = b.labels[b.labels.length - 1];
-  const schema = schemaOf(b);
+  const schema = qualify(ctx, schemaOf(b));
   const columns: Column[] = [];
   const indexes: IndexDef[] = [];
   const entity: RawEntity = {
@@ -391,7 +436,7 @@ function readTable(file: SourceFile, result: ParseResult, b: Block, engine: Engi
       if (c.labels[0]) ix.name = c.labels[0];
       indexes.push(ix);
     } else if (c.type === 'foreign_key') {
-      const rel = readForeignKey(file, name, schema, c);
+      const rel = readForeignKey(ctx, name, schema, c);
       if (rel) result.relations.push(rel);
     }
   }
@@ -443,7 +488,8 @@ function readColumn(file: SourceFile, result: ParseResult, table: string, schema
   return col;
 }
 
-function readForeignKey(file: SourceFile, table: string, schema: string | undefined, fk: Block): RawRelation | undefined {
+function readForeignKey(ctx: Ctx, table: string, schema: string | undefined, fk: Block): RawRelation | undefined {
+  const { file } = ctx;
   const fromColumns = columnList(fk.attrs.get('columns')?.toks);
   const refs = listItems(fk.attrs.get('ref_columns')?.toks ?? [])
     .map((item) => path(item))
@@ -457,7 +503,9 @@ function readForeignKey(file: SourceFile, table: string, schema: string | undefi
     const ci = first.length - 2;
     if (first[0] !== 'table' || ci < 2 || first[ci] !== 'column') return undefined;
     const target = first.slice(1, ci);
-    to = target.length > 1 ? { name: target[target.length - 1], schema: target[0] } : { name: target[0] };
+    const name = target[target.length - 1];
+    const toSchema = target.length > 1 ? qualify(ctx, target[0]) : unqualifiedTarget(ctx, name, schema);
+    to = toSchema ? { name, schema: toSchema } : { name };
   }
   const toColumns = refs.map((r) => (r[r.length - 2] === 'column' ? r[r.length - 1] : '')).filter(Boolean);
   const rel: RawRelation = {
@@ -479,4 +527,15 @@ function readForeignKey(file: SourceFile, table: string, schema: string | undefi
   if (onDelete) rel.onDelete = onDelete;
   if (onUpdate) rel.onUpdate = onUpdate;
   return rel;
+}
+
+/**
+ * Schema of the table an unqualified `table.<name>` reference points to: the one of this file in
+ * the referencing table's schema, else the only one of that name in the file; a table defined in
+ * another file is taken to share the referencing table's schema.
+ */
+function unqualifiedTarget(ctx: Ctx, name: string, from: string | undefined): string | undefined {
+  const schemas = ctx.tables.get(lower(name));
+  if (!schemas?.length || schemas.some((s) => lower(s) === lower(from))) return from;
+  return schemas.length === 1 ? schemas[0] : from;
 }
