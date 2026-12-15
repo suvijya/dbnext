@@ -7,6 +7,7 @@ import { sanitizeLayout, type Layout, type MapStatus } from '../core/protocol';
 import { globGroup, includePatterns, type ParserRegistry } from '../core/scan';
 import { CACHE_SETTINGS, SCAN_SETTINGS, readConfig, type DbNextConfig } from './config';
 import { savePngFile, saveSvgFile, writeMarkdown } from './exporter';
+import { exportInteractiveHtml } from './htmlExporter';
 import { WORKING_TREE, pickComparison, scanAtRef } from './gitRef';
 import { Log } from './log';
 import { NotesStore } from './notesStore';
@@ -143,6 +144,7 @@ export class Controller implements MapHost, vscode.Disposable {
       reg('dbnext.copyDbml', () => this.copyText('dbml')),
       reg('dbnext.copyPlantUml', () => this.copyText('plantuml')),
       reg('dbnext.exportPng', () => this.exportPng()),
+      reg('dbnext.exportHtml', () => this.exportHtml()),
       reg('dbnext.selectView', () => this.selectView()),
       reg('dbnext.openSource', (arg?: unknown) => this.openSourceArg(arg)),
       reg('dbnext.diffWithLiveDatabase', () => this.diffWithLiveDatabase()),
@@ -190,6 +192,21 @@ export class Controller implements MapHost, vscode.Disposable {
     } catch (e) {
       this.log.error('Markdown export failed', e);
       void vscode.window.showErrorMessage(`DBNext: could not write the Markdown file (${e instanceof Error ? e.message : String(e)}).`);
+    }
+  }
+
+  /** `DBNext: Export Interactive HTML…` - one self-contained page with the interactive map (see htmlExporter.ts). */
+  async exportHtml(): Promise<void> {
+    const model = this.model;
+    if (!model?.entities.length) {
+      void vscode.window.showInformationMessage(NO_SCHEMA);
+      return;
+    }
+    try {
+      await exportInteractiveHtml({ extensionUri: this.extensionUri, model, notes: this.notes, views: this.views, layout: this.getLayout(), log: this.log });
+    } catch (e) {
+      this.log.error('Interactive HTML export failed', e);
+      void vscode.window.showErrorMessage(`DBNext: could not export the interactive HTML page (${e instanceof Error ? e.message : String(e)}).`);
     }
   }
 

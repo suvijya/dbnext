@@ -37,7 +37,7 @@ export interface ToolbarCallbacks {
   onTogglePanel(): void;
 }
 
-export type ExportKind = 'markdown' | 'mermaid' | 'svg' | 'png' | 'dbml' | 'plantuml';
+export type ExportKind = 'markdown' | 'mermaid' | 'svg' | 'png' | 'dbml' | 'plantuml' | 'html';
 
 export class Toolbar {
   readonly el: HTMLElement;
@@ -138,18 +138,19 @@ export class Toolbar {
     this.exportPopover = el('div', { class: 'tb-popover', attrs: { role: 'menu', 'aria-label': 'Export' } });
     this.exportPopover.hidden = true;
     this.exportPopover.append(
-      this.menuItem('Export Markdown…', 'file', () => this.pick('markdown')),
+      this.menuItem('Export Markdown…', 'file', () => this.pick('markdown'), true),
       this.menuItem('Copy Mermaid (visible)', 'copy', () => this.pick('mermaid')),
       this.menuItem('Save PNG…', 'download', () => this.pick('png')),
       this.menuItem('Copy DBML (visible)', 'copy', () => this.pick('dbml')),
       this.menuItem('Copy PlantUML (visible)', 'copy', () => this.pick('plantuml')),
       this.menuItem('Save SVG…', 'download', () => this.pick('svg')),
+      this.menuItem('Export Interactive HTML…', 'file', () => this.pick('html'), true),
     );
     exportGroup.append(this.exportBtn, this.exportPopover);
 
     // Rescan + panel toggle
     const endGroup = el('div', { class: 'tb-group tb-end' });
-    const rescanBtn = button({ class: 'tb-btn', icon: uiIcon('refresh'), title: 'Rescan workspace', attrs: { 'aria-label': 'Rescan workspace' }, on: { click: () => this.cb.onRescan() } });
+    const rescanBtn = button({ class: 'tb-btn host-only', icon: uiIcon('refresh'), title: 'Rescan workspace', attrs: { 'aria-label': 'Rescan workspace' }, on: { click: () => this.cb.onRescan() } });
     const panelBtn = button({ class: 'tb-btn', icon: uiIcon('panel'), title: 'Toggle details panel', attrs: { 'aria-label': 'Toggle details panel' }, on: { click: () => this.cb.onTogglePanel() } });
     endGroup.append(rescanBtn, panelBtn);
 
@@ -167,8 +168,9 @@ export class Toolbar {
     return this.direction === 'LR' ? 'Left→Right' : 'Top→Bottom';
   }
 
-  private menuItem(label: string, iconName: Parameters<typeof uiIcon>[0], onClick: () => void): HTMLElement {
-    return button({ class: 'tb-menu-item', label, icon: uiIcon(iconName), attrs: { role: 'menuitem' }, on: { click: onClick } });
+  /** `hostOnly`: needs VS Code, hidden in the standalone HTML page (see host.ts). */
+  private menuItem(label: string, iconName: Parameters<typeof uiIcon>[0], onClick: () => void, hostOnly = false): HTMLElement {
+    return button({ class: hostOnly ? 'tb-menu-item host-only' : 'tb-menu-item', label, icon: uiIcon(iconName), attrs: { role: 'menuitem' }, on: { click: onClick } });
   }
 
   private pick(kind: ExportKind): void {

@@ -2,7 +2,7 @@
  * `dbnext` command line: scans a directory for database schemas (same parsers and defaults as the
  * extension) and prints / writes the result. Node only; never imported by the extension bundles.
  *
- *   dbnext scan <dir> [--format md|mermaid|dbml|plantuml|json] [--out file]
+ *   dbnext scan <dir> [--format md|mermaid|dbml|plantuml|json|html] [--source-link-base URL] [--out file]
  *   dbnext mcp [dir]   (Model Context Protocol server on stdio, see mcp.ts)
  */
 
@@ -10,22 +10,27 @@ import { mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'n
 import { basename, dirname, join, resolve } from 'node:path';
 import { toMarkdown, toMermaid } from '../core/export';
 import { toDbml, toPlantUml } from '../core/exportDiagrams';
+import { normalizeSourceLinkBase } from '../core/htmlExport';
 import type { EngineHint, FileResult, SchemaModel } from '../core/model';
 import { buildModel } from '../core/resolve';
 import { DEFAULT_EXCLUDES, decodeText, globToRegExp, includePatterns, parseFile } from '../core/scan';
 import { registry } from '../parsers';
+import { MissingBundleError, renderInteractiveHtml } from './html';
 import { runMcp } from './mcp';
 
-const FORMATS = ['md', 'mermaid', 'dbml', 'plantuml', 'json'] as const;
+const FORMATS = ['md', 'mermaid', 'dbml', 'plantuml', 'json', 'html'] as const;
 type Format = (typeof FORMATS)[number];
 
 const MAX_FILE_BYTES = 2048 * 1024;
 const SKIP_DIRS = new Set(['.git', 'node_modules']);
-const USAGE = `Usage: dbnext scan <dir> [--format md|mermaid|dbml|plantuml|json] [--out file]
+const USAGE = `Usage: dbnext scan <dir> [--format md|mermaid|dbml|plantuml|json|html] [--out file]
        dbnext mcp [dir]    MCP server on stdio for AI coding agents (dbnext mcp --help)
 
-  --format, -f  Output format (default: md)
+  --format, -f  Output format (default: md); html is a self-contained interactive map
   --out, -o     Write to a file instead of stdout
+  --source-link-base URL
+                html: link "Go to definition" to URL/<file>#L<line>
+                (e.g. https://github.com/org/repo/blob/main)
   --help, -h    Show this help
 `;
 
@@ -78,8 +83,10 @@ export function scanDirectory(root: string, name = basename(root)): SchemaModel 
   });
 }
 
-export function render(model: SchemaModel, format: Format): string {
+export function render(model: SchemaModel, format: Format, options: { sourceLinkBase?: string; root?: string } = {}): string {
   switch (format) {
+    case 'html':
+      return renderInteractiveHtml(model, options);
     case 'md':
       return toMarkdown(model, { generatorUrl: 'https://github.com/suvijya/dbnext' });
     case 'mermaid':
@@ -109,6 +116,7 @@ export function main(argv: string[]): number | Promise<number> {
   let dir: string | undefined;
   let format: Format = 'md';
   let out: string | undefined;
+  let sourceLinkBase: string | undefined;
   for (let i = 0; i < args.length; i++) {
     const a = args[i];
     if (a === '--help' || a === '-h') {
@@ -125,6 +133,13 @@ export function main(argv: string[]): number | Promise<number> {
       out = a.includes('=') ? a.slice(a.indexOf('=') + 1) : args[++i];
       if (!out) {
         process.stderr.write('dbnext: --out needs a file path\n');
+        return 1;
+      }
+    } else if (a === '--source-link-base' || a.startsWith('--source-link-base=')) {
+      const v = a.includes('=') ? a.slice(a.indexOf('=') + 1) : args[++i];
+      sourceLinkBase = normalizeSourceLinkBase(v);
+      if (!sourceLinkBase) {
+        process.stderr.write('dbnext: --source-link-base must be an http(s) URL without ? or #, e.g. https://github.com/org/repo/blob/main\n');
         return 1;
       }
     } else if (a.startsWith('-')) {
@@ -149,7 +164,14 @@ export function main(argv: string[]): number | Promise<number> {
     return 1;
   }
   const model = scanDirectory(root);
-  const text = render(model, format);
+  let text: string;
+  try {
+    text = render(model, format, { sourceLinkBase, root });
+  } catch (e) {
+    if (!(e instanceof MissingBundleError)) throw e;
+    process.stderr.write(`dbnext: ${e.message}\n`);
+    return 1;
+  }
   if (out) {
     const target = resolve(out);
     mkdirSync(dirname(target), { recursive: true });
