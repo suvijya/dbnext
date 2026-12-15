@@ -192,6 +192,12 @@
         "command": "dbnext.showLog",
         "title": "Show Scan Log",
         "category": "DBNext"
+      },
+      {
+        "command": "dbnext.generateSeed",
+        "title": "Generate Seed Data…",
+        "category": "DBNext",
+        "icon": "$(beaker)"
       }
     ],
     "viewsContainers": {
@@ -293,6 +299,11 @@
           "command": "dbnext.openSource",
           "when": "view == dbnext.schema && viewItem =~ /^(entity|column|enum|engineEvidence|relation|warning)$/",
           "group": "navigation@2"
+        },
+        {
+          "command": "dbnext.generateSeed",
+          "when": "view == dbnext.schema && viewItem == entity",
+          "group": "seed@1"
         }
       ],
       "commandPalette": [
