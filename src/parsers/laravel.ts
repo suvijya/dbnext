@@ -328,7 +328,9 @@ function buildColumns(def: Call, ctx: Ctx, ref: SourceRef): Built | undefined {
   // auto-increment primary keys
   if (name === 'id') return { columns: [mk(colName ?? 'id', 'bigint', { primaryKey: true, generated: true })] };
   if (/^(bigIncrements|increments|mediumIncrements|smallIncrements|tinyIncrements)$/.test(name)) {
-    return { columns: [mk(colName ?? 'id', 'bigint', { primaryKey: true, generated: true })] };
+    // `increments` is an INT (not BIGINT) key: foreign keys to it are `unsignedInteger`.
+    const type = name === 'increments' ? 'integer' : name === 'bigIncrements' ? 'bigint' : name.replace(/Increments$/, 'int');
+    return { columns: [mk(colName ?? 'id', type, { primaryKey: true, generated: true })] };
   }
 
   // foreign-key helpers

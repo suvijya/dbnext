@@ -13,6 +13,7 @@ import type { EngineHint, FileResult, SchemaModel } from '../core/model';
 import { buildModel } from '../core/resolve';
 import { DEFAULT_EXCLUDES, decodeText, globToRegExp, includePatterns, parseFile } from '../core/scan';
 import { registry } from '../parsers';
+import { runLint } from './lint';
 
 const FORMATS = ['md', 'mermaid', 'dbml', 'plantuml', 'json'] as const;
 type Format = (typeof FORMATS)[number];
@@ -20,6 +21,7 @@ type Format = (typeof FORMATS)[number];
 const MAX_FILE_BYTES = 2048 * 1024;
 const SKIP_DIRS = new Set(['.git', 'node_modules']);
 const USAGE = `Usage: dbnext scan <dir> [--format md|mermaid|dbml|plantuml|json] [--out file]
+       dbnext lint <dir> [--format text|json|sarif] [--fail-on error|warning|info|never] [--out file]
 
   --format, -f  Output format (default: md)
   --out, -o     Write to a file instead of stdout
@@ -97,6 +99,7 @@ export function main(argv: string[]): number {
     process.stdout.write(USAGE);
     return cmd ? 0 : 1;
   }
+  if (cmd === 'lint') return runLint(args, (root) => scanDirectory(root));
   if (cmd !== 'scan') {
     process.stderr.write(`dbnext: unknown command '${cmd}'\n\n${USAGE}`);
     return 1;

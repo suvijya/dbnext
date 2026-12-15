@@ -524,6 +524,7 @@ export class Diagram {
     const nodesClone = this.nodesLayer.cloneNode(true) as SVGGElement;
     for (const el of Array.from(edgesClone.querySelectorAll('.edge'))) el.classList.remove('active', 'dim');
     for (const el of Array.from(nodesClone.querySelectorAll('.node'))) el.classList.remove('selected', 'neighbor', 'dimmed', 'search-match', 'search-current');
+    for (const el of Array.from(nodesClone.querySelectorAll('.card-health'))) el.remove(); // Schema Doctor badges are UI only
     out.append(edgesClone, nodesClone);
 
     const xml = new XMLSerializer().serializeToString(out);

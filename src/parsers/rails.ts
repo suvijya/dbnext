@@ -183,7 +183,14 @@ function addIndexFrom(args: Args, ctx: TCtx, ref: SourceRef): void {
   if (!columns.length) return;
   const unique = boolValue(args.named.get('unique')?.text) === true;
   const name = stringValue(args.named.get('name')?.text);
-  ctx.indexes.push({ columns, unique, ...(name ? { name } : {}), source: ref });
+  ctx.indexes.push({ columns, unique, ...(name ? { name } : {}), ...indexOptions(args), source: ref });
+}
+
+/** `where:` (partial index) and `using:` (index method) options of `t.index` / `add_index`. */
+function indexOptions(args: Args): Pick<IndexDef, 'where' | 'using'> {
+  const where = stringValue(args.named.get('where')?.text);
+  const using = stringValue(args.named.get('using')?.text)?.toLowerCase();
+  return { ...(where ? { where } : {}), ...(using && using !== 'btree' ? { using } : {}) };
 }
 
 /** Reads `key: value` out of a hash literal text such as `{ to_table: :accounts }`. */
@@ -222,6 +229,7 @@ function parseSchema(file: SourceFile, code: Code): ParseResult {
     result.entities.push(entity);
     const ctx: TCtx = { table: h.name, file: file.path, cols: entity.columns, indexes: entity.indexes!, relations: result.relations };
     collectTableBody(code, h.blockStart, h.blockEnd, ctx);
+    markCompositeKey(h, entity);
   }
 
   for (const em of m.matchAll(/^[ \t]*create_enum\b/gm)) {
@@ -247,11 +255,28 @@ function parseSchema(file: SourceFile, code: Code): ParseResult {
   return result;
 }
 
+/** `primary_key: ["tag_id", "account_id"]` (composite key, no `id` column). */
+function compositeKey(h: ReturnType<typeof tableHeader>): string[] {
+  const text = h.args.named.get('primary_key')?.text;
+  return text && /^\s*\[/.test(text) ? listValues(text) : [];
+}
+
+/** Flags the columns of a composite `primary_key:` option once the table body has been read. */
+function markCompositeKey(h: ReturnType<typeof tableHeader>, entity: RawEntity): void {
+  for (const name of compositeKey(h)) {
+    const c = entity.columns.find((x) => x.name === name);
+    if (c) {
+      c.primaryKey = true;
+      c.nullable = false;
+    }
+  }
+}
+
 function buildCreateTable(h: ReturnType<typeof tableHeader>, file: SourceFile): RawEntity {
   const cols: Column[] = [];
   const idOpt = h.args.named.get('id')?.text;
   const pkName = stringValue(h.args.named.get('primary_key')?.text) ?? 'id';
-  if (boolValue(idOpt) !== false) {
+  if (boolValue(idOpt) !== false && !compositeKey(h).length) {
     const pkType = idOpt ? (stringValue(idOpt) ?? 'bigint') : 'bigint';
     cols.push(column(pkName, pkType, { primaryKey: true, nullable: false, generated: true }));
   }
@@ -306,7 +331,7 @@ function addIndexStatement(code: Code, kwEnd: number, file: SourceFile, entities
     kind: 'table',
     partial: true,
     columns: [],
-    indexes: [{ columns, unique, ...(name ? { name } : {}), source: sourceRef(file, code.lineAt(kwEnd)) }],
+    indexes: [{ columns, unique, ...(name ? { name } : {}), ...indexOptions(args), source: sourceRef(file, code.lineAt(kwEnd)) }],
     source: sourceRef(file, code.lineAt(kwEnd)),
   });
 }
@@ -366,6 +391,7 @@ function migrationStatement(code: Code, kw: string, at: number, kwEnd: number, f
       indexes: entity.indexes!,
       relations: result.relations,
     });
+    markCompositeKey(h, entity);
     return;
   }
   if (kw === 'create_join_table') {

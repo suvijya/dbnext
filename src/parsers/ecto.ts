@@ -344,8 +344,8 @@ function parseMigration(file: SourceFile, code: Code): ParseResult {
     if (cols.length) entities.push({ name, kind: 'table', partial: true, columns: cols, source: sourceRef(file, line) });
   }
 
-  // create index / unique_index
-  for (const im of m.matchAll(/\bcreate(?:_if_not_exists)?\s+(unique_index|index)\s*\(/g)) {
+  // create index / unique_index, also with parentheses: `create_if_not_exists(index(:t, [:c]))`
+  for (const im of m.matchAll(/\bcreate(?:_if_not_exists)?(?:\s+|\s*\(\s*)(unique_index|index)\s*\(/g)) {
     const at = im.index!;
     if (!inActive(at) || !code.isCode(at)) continue;
     const open = at + im[0].length - 1;
@@ -357,13 +357,16 @@ function parseMigration(file: SourceFile, code: Code): ParseResult {
     if (!columns.length) continue;
     const unique = im[1] === 'unique_index' || boolValue(args.named.get('unique')?.text) === true;
     const idxName = stringValue(args.named.get('name')?.text);
+    const where = stringValue(args.named.get('where')?.text);
+    const using = stringValue(args.named.get('using')?.text)?.toLowerCase();
+    const extra = { ...(where ? { where } : {}), ...(using && using !== 'btree' ? { using } : {}) };
     const line = code.lineAt(at);
     entities.push({
       name,
       kind: 'table',
       partial: true,
       columns: [],
-      indexes: [{ columns, unique, ...(idxName ? { name: idxName } : {}), source: sourceRef(file, line) }],
+      indexes: [{ columns, unique, ...(idxName ? { name: idxName } : {}), ...extra, source: sourceRef(file, line) }],
       source: sourceRef(file, line),
     });
   }

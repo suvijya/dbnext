@@ -829,19 +829,21 @@ function parseCreateIndex(ctx: Ctx, start: number, end: number): void {
   if (!cur.kw('ON')) return;
   const tbl = cur.name();
   if (!tbl) return;
-  if (cur.kw('USING')) cur.word();
+  const using = cur.kw('USING') ? cur.word()?.text.toLowerCase() : undefined;
   if (cur.peek() !== '(') return;
   const g = cur.group();
   if (!g) return;
   const cols = indexColumns(ctx.code, g.open);
   if (!cols.length) return;
+  const where = /\bWHERE\b([\s\S]*)$/i.exec(ctx.s.slice(g.close + 1, end))?.[1].trim().replace(/;$/, '').trim();
+  const extra = { ...(where ? { where } : {}), ...(using && using !== 'btree' ? { using } : {}) };
   ctx.entities.push({
     name: tbl.name,
     schema: tbl.schema,
     kind: 'table',
     partial: true,
     columns: [],
-    indexes: [{ name: indexName, columns: cols, unique, source: sourceRef(ctx.file, ctx.code.lineAt(start)) }],
+    indexes: [{ name: indexName, columns: cols, unique, ...extra, source: sourceRef(ctx.file, ctx.code.lineAt(start)) }],
     source: sourceRef(ctx.file, ctx.code.lineAt(start)),
   });
 }

@@ -192,6 +192,12 @@
         "command": "dbnext.showLog",
         "title": "Show Scan Log",
         "category": "DBNext"
+      },
+      {
+        "command": "dbnext.showSchemaProblems",
+        "title": "Show Schema Problems",
+        "category": "DBNext",
+        "icon": "$(checklist)"
       }
     ],
     "viewsContainers": {
@@ -430,6 +436,39 @@
           "type": "boolean",
           "default": false,
           "description": "Rewrite the Markdown DB map file automatically after every scan (only if it already exists or was exported once)."
+        },
+        "dbnext.lint.enabled": {
+          "type": "boolean",
+          "default": true,
+          "description": "Run the Schema Doctor after every scan: schema design problems (missing primary keys, foreign key type mismatches, unindexed foreign keys…) appear in the Problems panel and on the DB Map."
+        },
+        "dbnext.lint.rules": {
+          "type": "object",
+          "default": {},
+          "markdownDescription": "Severity per Schema Doctor rule (`off`, `info`, `warning` or `error`); rules not listed keep their default. Also read by `dbnext lint` from `.vscode/settings.json`.",
+          "additionalProperties": false,
+          "properties": {
+            "no-primary-key": { "type": "string", "enum": ["off", "info", "warning", "error"], "default": "warning", "description": "Table without a primary key. A table has no primary key and no unique NOT NULL key, so rows cannot be addressed reliably (updates, deletes, replication, ORMs)." },
+            "fk-type-mismatch": { "type": "string", "enum": ["off", "info", "warning", "error"], "default": "warning", "description": "Foreign key type differs from the referenced column. A foreign key column is narrower than, or of another type than, the column it references (integer referencing bigint, text referencing uuid): it overflows as ids grow or forces a cast on every join." },
+            "fk-not-indexed": { "type": "string", "enum": ["off", "info", "warning", "error"], "default": "info", "description": "Foreign key without an index. No index starts with the foreign key columns, so joins and ON DELETE checks on the parent scan the whole table. Only checked where indexes are declared in the sources and the engine does not add them itself." },
+            "fk-to-non-unique": { "type": "string", "enum": ["off", "info", "warning", "error"], "default": "warning", "description": "Foreign key references non-unique columns. A declared foreign key references columns that are neither the primary key nor covered by a unique constraint of the target table." },
+            "set-null-on-required": { "type": "string", "enum": ["off", "info", "warning", "error"], "default": "error", "description": "ON DELETE / ON UPDATE SET NULL on a NOT NULL column. The referential action sets a NOT NULL foreign key column to NULL, so deleting or updating the parent row fails." },
+            "not-null-fk-cycle": { "type": "string", "enum": ["off", "info", "warning", "error"], "default": "warning", "description": "Cycle of NOT NULL foreign keys. Tables reference each other through NOT NULL foreign keys, so no row can be inserted first unless the constraints are deferrable." },
+            "join-table-without-unique": { "type": "string", "enum": ["off", "info", "warning", "error"], "default": "warning", "description": "Join table allows duplicate pairs. A many-to-many join table has no primary key or unique constraint over its foreign key columns, so the same pair can be linked twice." },
+            "duplicate-index": { "type": "string", "enum": ["off", "info", "warning", "error"], "default": "warning", "description": "Duplicate index. An index has exactly the same columns as the primary key, a unique constraint or another index (or a Prisma @id is also @unique), and only costs writes and storage. Partial and non-B-tree indexes are not compared." },
+            "redundant-index": { "type": "string", "enum": ["off", "info", "warning", "error"], "default": "info", "description": "Redundant prefix index. A non-unique index is a leading prefix of another index, which can serve the same lookups. Partial and non-B-tree indexes are not compared." },
+            "external-reference": { "type": "string", "enum": ["off", "info", "warning", "error"], "default": "info", "description": "Reference to an undefined table. A relation points at a table that is not defined in the scanned sources (a framework table, another service, or a typo)." },
+            "missing-foreign-key": { "type": "string", "enum": ["off", "info", "warning", "error"], "default": "info", "description": "Reference without a foreign key constraint. A column looks like a reference to another table (user_id → users.id) in a table that declares other foreign keys, but no constraint enforces this one." },
+            "reserved-word": { "type": "string", "enum": ["off", "info", "warning", "error"], "default": "info", "description": "Reserved SQL word used as a name. A table or column is named after a reserved SQL keyword of its database (user, order, group…), so every hand-written query must quote it." },
+            "mixed-naming": { "type": "string", "enum": ["off", "info", "warning", "error"], "default": "info", "description": "Mixed naming styles in a table. The columns of a table mix snake_case, camelCase and PascalCase names." },
+            "money-float": { "type": "string", "enum": ["off", "info", "warning", "error"], "default": "warning", "description": "Money stored as a floating-point number. A money-like column (price, amount, cost, total, balance…) uses float / double / real, which cannot represent cents exactly. Use decimal / numeric or integer cents." },
+            "enum-default-invalid": { "type": "string", "enum": ["off", "info", "warning", "error"], "default": "error", "description": "Enum default is not an enum value. An enum column's default value is not one of the values of its enum, so inserts relying on the default fail." },
+            "negative-boolean": { "type": "string", "enum": ["off", "info", "warning", "error"], "default": "info", "description": "Negatively named boolean. A boolean column has a negative name (not_*, is_not_*, dont_*, never_*), which leads to double negations in code and queries." },
+            "polymorphic-association": { "type": "string", "enum": ["off", "info", "warning", "error"], "default": "info", "description": "Polymorphic association. A *_type + *_id column pair stores references to several tables; no foreign key can enforce them." },
+            "inconsistent-timestamps": { "type": "string", "enum": ["off", "info", "warning", "error"], "default": "info", "description": "Inconsistent timestamp column names. Tables of the same technology name their creation / update timestamps differently (created_at, createdAt, inserted_at…)." },
+            "wide-table": { "type": "string", "enum": ["off", "info", "warning", "error"], "default": "info", "description": "Very wide table. A table has more than 60 columns, which often means it mixes several concerns." },
+            "isolated-table": { "type": "string", "enum": ["off", "info", "warning", "error"], "default": "off", "description": "Table without relations. A table neither references nor is referenced by any other table." }
+          }
         }
       }
     }

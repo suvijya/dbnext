@@ -194,6 +194,8 @@ function applyPatch(c: Column, set: ColumnPatch): void {
 
 function sameIndex(a: IndexDef, b: IndexDef): boolean {
   if (a.name && b.name && same(a.name, b.name)) return true;
+  // A partial index (or one using another method) is a different index from the plain one on the same columns.
+  if ((a.where ?? '') !== (b.where ?? '') || (a.using ?? '') !== (b.using ?? '')) return false;
   return a.unique === b.unique && a.columns.length === b.columns.length && a.columns.every((c, i) => same(c, b.columns[i]));
 }
 
@@ -1714,6 +1716,7 @@ function toEntity(e: WEntity): Entity {
   if (e.group) out.group = e.group;
   if (e.external) out.external = true;
   if (e.joinTable) out.joinTable = true;
+  if (!e.full && !e.external) out.partial = true;
   out.provenance = entityProvenance(e, files);
   return out;
 }

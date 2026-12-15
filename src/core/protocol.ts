@@ -4,6 +4,7 @@
  */
 
 import type { SchemaDiff } from './diff';
+import type { LintFinding } from './lint';
 import type { SchemaModel, SourceRef } from './model';
 import type { Notes } from './notes';
 import type { SavedView } from './views';
@@ -41,11 +42,13 @@ export type HostMessage =
   /** Applies the saved view with this name (undefined shows all tables). */
   | { type: 'applyView'; name?: string }
   /** A (new) schema model. `layout` holds saved manual positions; `focus` selects and centres an entity. */
-  | { type: 'model'; model: SchemaModel; layout: Layout; notes?: Notes; views?: SavedView[]; focus?: string }
+  | { type: 'model'; model: SchemaModel; layout: Layout; notes?: Notes; views?: SavedView[]; focus?: string; lint?: LintFinding[] }
   /** The user notes changed on disk (`.dbnext/notes.json`). */
   | { type: 'notes'; notes: Notes }
   /** The saved views changed (.dbnext/views.json). */
   | { type: 'views'; views: SavedView[] }
+  /** Schema Doctor findings changed (lint settings edited); empty when linting is disabled. */
+  | { type: 'lint'; findings: LintFinding[] }
   /** Asks the webview to export the diagram as PNG (e.g. from the command palette). */
   | { type: 'exportPng' }
   /** Scan progress / state. `message` is shown to the user when present. */

@@ -28,6 +28,8 @@ import { SidePanel } from './sidePanel';
 import { Overlays } from './overlays';
 import { DiffView } from './diffView';
 import { buildSearchItems, matchedEntityIds, search, type SearchItem } from './search';
+import type { LintFinding } from '../core/lint';
+import { decorateCards } from './health';
 
 interface Pos {
   x: number;
@@ -58,6 +60,8 @@ class App {
   private searchIndex = -1;
 
   private visible: VisibleGraph | null = null;
+  /** Schema Doctor findings from the host (empty when linting is off). */
+  private lint: readonly LintFinding[] = [];
 
   private persistTimer = 0;
   private saveLayoutTimer = 0;
@@ -147,6 +151,8 @@ class App {
       this.views = m.views ?? [];
       if (this.activeView && !this.views.some((v) => v.name === this.activeView)) this.activeView = null;
       this.toolbar.setViews(this.views, this.activeView);
+      this.lint = m.lint ?? [];
+      this.sidePanel.setFindings(this.lint);
       this.onModel(m.model, m.layout, m.focus);
     } else if (m.type === 'views') {
       this.setViews(m.views);
@@ -162,6 +168,11 @@ class App {
       this.focusEntity(m.entityId);
     } else if (m.type === 'diff') {
       this.diffView.show(m.diff, m.base, m.head);
+    } else if (m.type === 'lint') {
+      this.lint = m.findings;
+      this.sidePanel.setFindings(this.lint);
+      decorateCards(this.diagram.svgRoot, this.lint);
+      if (this.model && !this.sidePanel.isEditing()) this.sidePanel.render(this.state.selection);
     }
   }
 
@@ -241,6 +252,7 @@ class App {
         nameOf: (id) => this.nameOf(id),
         notes: this.notes,
       });
+      decorateCards(this.diagram.svgRoot, this.lint);
       this.afterRender(opts);
       this.overlays.setBusy(null);
     };

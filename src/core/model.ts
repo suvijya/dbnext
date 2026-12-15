@@ -237,6 +237,10 @@ export interface IndexDef {
   name?: string;
   columns: string[];
   unique: boolean;
+  /** Predicate of a partial index (`WHERE deleted_at IS NULL`), as written. */
+  where?: string;
+  /** Index method when not the default (`gin`, `gist`, `hash`…). */
+  using?: string;
   source?: SourceRef;
 }
 
@@ -277,6 +281,11 @@ export interface Entity {
   external?: boolean;
   /** Pure junction table of a many-to-many relationship (set by the resolver). */
   joinTable?: boolean;
+  /**
+   * Set by the resolver when no complete definition was seen, only partial contributions such as
+   * `ALTER TABLE … ADD COLUMN` or an ORM model without columns: keys and indexes may be missing.
+   */
+  partial?: boolean;
   /** Set by the resolver: where this entity comes from and how certain it is. */
   provenance?: Provenance;
 }
