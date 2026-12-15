@@ -3,6 +3,7 @@
  * extension) and prints / writes the result. Node only; never imported by the extension bundles.
  *
  *   dbnext scan <dir> [--format md|mermaid|dbml|plantuml|json] [--out file]
+ *   dbnext mcp [dir]   (Model Context Protocol server on stdio, see mcp.ts)
  */
 
 import { mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
@@ -13,6 +14,7 @@ import type { EngineHint, FileResult, SchemaModel } from '../core/model';
 import { buildModel } from '../core/resolve';
 import { DEFAULT_EXCLUDES, decodeText, globToRegExp, includePatterns, parseFile } from '../core/scan';
 import { registry } from '../parsers';
+import { runMcp } from './mcp';
 
 const FORMATS = ['md', 'mermaid', 'dbml', 'plantuml', 'json'] as const;
 type Format = (typeof FORMATS)[number];
@@ -20,6 +22,7 @@ type Format = (typeof FORMATS)[number];
 const MAX_FILE_BYTES = 2048 * 1024;
 const SKIP_DIRS = new Set(['.git', 'node_modules']);
 const USAGE = `Usage: dbnext scan <dir> [--format md|mermaid|dbml|plantuml|json] [--out file]
+       dbnext mcp [dir]    MCP server on stdio for AI coding agents (dbnext mcp --help)
 
   --format, -f  Output format (default: md)
   --out, -o     Write to a file instead of stdout
@@ -90,13 +93,15 @@ export function render(model: SchemaModel, format: Format): string {
   }
 }
 
-export function main(argv: string[]): number {
+/** Returns the exit code; long-running subcommands (mcp) return a promise of it. */
+export function main(argv: string[]): number | Promise<number> {
   const args = [...argv];
   const cmd = args.shift();
   if (!cmd || cmd === '--help' || cmd === '-h' || cmd === 'help') {
     process.stdout.write(USAGE);
     return cmd ? 0 : 1;
   }
+  if (cmd === 'mcp') return runMcp(args, (root) => scanDirectory(root));
   if (cmd !== 'scan') {
     process.stderr.write(`dbnext: unknown command '${cmd}'\n\n${USAGE}`);
     return 1;
@@ -156,4 +161,12 @@ export function main(argv: string[]): number {
   return 0;
 }
 
-process.exitCode = main(process.argv.slice(2));
+void Promise.resolve(main(process.argv.slice(2))).then(
+  (code) => {
+    process.exitCode = code;
+  },
+  (e: unknown) => {
+    process.stderr.write(`dbnext: ${e instanceof Error ? e.message : String(e)}\n`);
+    process.exitCode = 1;
+  },
+);

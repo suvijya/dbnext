@@ -3,6 +3,7 @@
 !dist/web/extension.js
 !dist/webview/main.js
 !dist/webview/main.css
+!dist/cli.js
 !media/icon.png
 !media/dbnext.svg
 !media/screenshot.png
