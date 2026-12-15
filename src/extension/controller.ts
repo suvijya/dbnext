@@ -19,9 +19,12 @@ import { serializeViews, type SavedView } from '../core/views';
 import { toDbml, toPlantUml } from '../core/exportDiagrams';
 import { emptyNotes, serializeNotes, type Notes } from '../core/notes';
 import { introspectToModel } from '../core/introspect';
+import { generateCodeCommand } from './codegen';
 import { MapPanel, type MapHost } from './mapPanel';
+import { generateSeedData } from './seedCommand';
 import { Scanner, excludeMatcher, type ScanOutput } from './scanner';
 import { StatusBar } from './statusBar';
+import { copyMigration, exportSchemaDdl, openMigration, type DiffContext } from './sqlCommands';
 import { SchemaTreeProvider, isSchemaNode, sourceOf, type SchemaNode } from './treeView';
 import { registerChatFeatures } from './ai';
 
@@ -59,7 +62,7 @@ export class Controller implements MapHost, vscode.Disposable {
   statusMessage: string | undefined;
   readonly onDidChange: vscode.Event<void>;
 
-  private lastDiff: { diff: SchemaDiff; base: string; head: string } | undefined;
+  private lastDiff: (DiffContext & { diff: SchemaDiff }) | undefined;
   private uris = new Map<string, vscode.Uri>();
   private modelSignature = '';
   private notes: Notes = emptyNotes();
@@ -171,6 +174,10 @@ export class Controller implements MapHost, vscode.Disposable {
       reg('dbnext.copyDiffMarkdown', () => this.copyDiffMarkdown()),
       reg('dbnext.revealEntity', (id?: unknown) => this.revealEntity(id)),
       reg('dbnext.showHistory', () => this.history.show()),
+      reg('dbnext.generateSeed', (arg?: unknown) => generateSeedData(this.model, arg, this.log)),
+      reg('dbnext.generateCode', () => this.generateCode()),
+      reg('dbnext.exportSqlDdl', () => exportSchemaDdl(this.model)),
+      reg('dbnext.generateMigrationSql', () => this.generateMigrationSql()),
     ];
   }
 
@@ -254,7 +261,7 @@ export class Controller implements MapHost, vscode.Disposable {
       );
       if (!result) return;
       const diff = diffSchemas(result.base, result.head);
-      this.lastDiff = { diff, base: picked.base, head: picked.head };
+      this.lastDiff = { diff, base: picked.base, head: picked.head, before: result.base, after: result.head, purpose: `Applies the schema changes from ${picked.base} to ${picked.head}.` };
       this.log.info(`Schema diff ${picked.base} -> ${picked.head}: ${diffSummaryText(diff)}.`);
       MapPanel.show(this).showDiff(diff, picked.base, picked.head);
     } catch (e) {
@@ -282,7 +289,8 @@ export class Controller implements MapHost, vscode.Disposable {
       const liveModel = introspectToModel({ ...rows, engine: conn.engine, workspaceName: conn.database });
       const diff = diffSchemas(liveModel, model);
       const label = `live database ${conn.database}`;
-      this.lastDiff = { diff, base: label, head: 'code' };
+      // Base = the database as it is, head = the code: the migration makes the database match the code.
+      this.lastDiff = { diff, base: label, head: 'code', before: liveModel, after: model, dialect: conn.engine, purpose: `Makes ${label} match the schema defined in the code.` };
       this.log.info(`Schema diff ${label} -> code: ${diffSummaryText(diff)}.`);
       MapPanel.show(this).showDiff(diff, label, 'code');
     } catch (e) {
@@ -307,6 +315,17 @@ export class Controller implements MapHost, vscode.Disposable {
     if (!last) return;
     await vscode.env.clipboard.writeText(diffToMarkdown(last.diff, { base: last.base, head: last.head }));
     void vscode.window.showInformationMessage(`DBNext: copied the schema changelog (${diffSummaryText(last.diff)}).`);
+  }
+
+  /** `DBNext: Generate Migration SQL from Diff` - migration of the last comparison (runs one first when there is none). */
+  async generateMigrationSql(): Promise<void> {
+    if (!this.lastDiff) await this.compareWithRef();
+    if (this.lastDiff) await openMigration(this.lastDiff);
+  }
+
+  /** Diff view "Copy migration SQL": up script of the last comparison in the chosen dialect. */
+  async copyDiffMigration(dialect: unknown): Promise<void> {
+    if (this.lastDiff) await copyMigration(this.lastDiff, dialect);
   }
 
   // ── MapHost ──
@@ -340,6 +359,11 @@ export class Controller implements MapHost, vscode.Disposable {
     await vscode.env.clipboard.writeText(text);
     const n = subset?.length ?? model.entities.length;
     void vscode.window.showInformationMessage(`DBNext: copied ${format === 'dbml' ? 'DBML' : 'PlantUML'} for ${n} ${n === 1 ? 'table' : 'tables'}.`);
+  }
+
+  /** `DBNext: Generate Code from Schema…` (all tables, or the map's visible tables). */
+  async generateCode(entityIds?: string[]): Promise<void> {
+    await generateCodeCommand(this.model, entityIds);
   }
 
   private exportPng(): void {

@@ -76,6 +76,7 @@ class App {
   private readonly query: QueryModes;
   private readonly diffView = new DiffView({
     onCopyMarkdown: () => post({ type: 'copyDiffMarkdown' }),
+    onCopyMigration: (dialect) => post({ type: 'copyDiffMigration', dialect }),
     onClose: () => this.diffView.hide(),
   });
   private readonly timeMachine: TimeMachine;
@@ -518,6 +519,7 @@ class App {
     else if (kind === 'png') this.exportPng();
     else if (kind === 'mermaid') post({ type: 'copyMermaid', ...this.visibleSubset() });
     else if (kind === 'html') post({ type: 'exportHtml' });
+    else if (kind === 'code') post({ type: 'generateCode', ...this.visibleSubset() });
     else post({ type: 'exportSvg', svg: this.diagram.buildExportSvg() });
   }
 

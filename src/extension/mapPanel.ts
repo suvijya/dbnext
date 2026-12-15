@@ -31,6 +31,8 @@ export interface MapHost {
   receiveOther?(message: { type?: unknown; [key: string]: unknown }, panel: MapPanel): void;
   /** Schema Doctor findings for the current model (empty when linting is disabled). */
   getLintFindings?(): readonly LintFinding[];
+  generateCode(entityIds?: string[]): Promise<void>;
+  copyDiffMigration(dialect: unknown): Promise<void>;
 }
 
 export interface ShowOptions {
@@ -217,6 +219,9 @@ export class MapPanel implements vscode.Disposable {
       case 'copyDiffMarkdown':
         void this.host.copyDiffMarkdown();
         break;
+      case 'copyDiffMigration':
+        void this.host.copyDiffMigration(m.dialect);
+        break;
       case 'showLog':
         this.host.runCommand('dbnext.showLog');
         break;
@@ -244,6 +249,11 @@ export class MapPanel implements vscode.Disposable {
       case 'copyText': {
         const ids = Array.isArray(m.entityIds) ? m.entityIds.filter((x): x is string => typeof x === 'string') : undefined;
         if (m.format === 'dbml' || m.format === 'plantuml') void this.host.copyText(m.format, ids);
+        break;
+      }
+      case 'generateCode': {
+        const ids = Array.isArray(m.entityIds) ? m.entityIds.filter((x): x is string => typeof x === 'string') : undefined;
+        void this.host.generateCode(ids);
         break;
       }
       case 'savePng':

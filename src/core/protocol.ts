@@ -6,6 +6,7 @@
 import type { SchemaDiff } from './diff';
 import type { HistoryEvent, HistoryRequest } from './historyTypes';
 import type { LintFinding } from './lint';
+import type { SqlDialect } from './logicalType';
 import type { SchemaModel, SourceRef } from './model';
 import type { Notes } from './notes';
 import type { SavedView } from './views';
@@ -88,4 +89,8 @@ export type WebviewMessage =
   /** Opens generated SQL (join path query) in a new untitled `sql` editor. */
   | { type: 'openSql'; sql: string }
   /** Schema history: probe availability, load the history, cancel loading. */
-  | { type: 'history'; request: HistoryRequest };
+  | { type: 'history'; request: HistoryRequest }
+  /** Opens "Generate Code from Schema…" for entityIds (the visible tables), or all tables. */
+  | { type: 'generateCode'; entityIds?: string[] }
+  /** Copies the migration SQL of the diff shown; `auto` uses the detected dialect. */
+  | { type: 'copyDiffMigration'; dialect?: SqlDialect | 'auto' };
