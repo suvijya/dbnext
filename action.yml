@@ -1,0 +1,113 @@
+# DBNext GitHub Action: Schema Doctor (SARIF), a sticky schema-diff comment on pull requests and DB map
+# exports, all read from the code; no database connection. Usage: docs/github-action.md.
+# The logic lives in scripts/action/run.mjs; this file only builds the CLI and wires the inputs to it.
+name: DBNext schema check
+description: Lint the database schema in your code (SARIF), comment schema diffs on pull requests, export an ER map. No DB needed.
+author: suvijya
+branding:
+  icon: database
+  color: blue
+
+inputs:
+  path:
+    description: Project directory to scan, relative to the workspace.
+    required: false
+    default: '.'
+  lint:
+    description: Run Schema Doctor (true or false).
+    required: false
+    default: 'true'
+  fail-on:
+    description: Fail the step when Schema Doctor reports a finding of this severity or higher - error, warning, info or never. Checked after every other output has been written.
+    required: false
+    default: error
+  sarif:
+    description: Where to write the SARIF report for code scanning, relative to the workspace. Empty to skip it. Needs lint.
+    required: false
+    default: dbnext.sarif
+  pr-comment:
+    description: On pull_request events, post or update one comment with the schema diff between the base and head commits. The only time the action calls the GitHub API (with token).
+    required: false
+    default: 'true'
+  dbmap:
+    description: Optional path to write DBMAP.md (Markdown with a Mermaid ER diagram), relative to the workspace.
+    required: false
+    default: ''
+  html:
+    description: Optional path to write the self-contained interactive HTML map (for example for GitHub Pages), relative to the workspace.
+    required: false
+    default: ''
+  token:
+    description: Token for the pull request comment (needs pull-requests write). Passed to the script only when pr-comment is true.
+    required: false
+    default: ${{ github.token }}
+  node-version:
+    description: Node.js version to set up (18 or later). Empty to use the Node.js already on PATH.
+    required: false
+    default: '22'
+
+outputs:
+  findings:
+    description: Number of Schema Doctor findings (0 when lint is off).
+    value: ${{ steps.dbnext.outputs.findings }}
+  errors:
+    description: Number of error findings.
+    value: ${{ steps.dbnext.outputs.errors }}
+  warnings:
+    description: Number of warning findings.
+    value: ${{ steps.dbnext.outputs.warnings }}
+  schema-changed:
+    description: On pull requests 'true' when the schema differs between base and head, else 'false'; empty when the diff could not be computed.
+    value: ${{ steps.dbnext.outputs.schema-changed }}
+  sarif-file:
+    description: Absolute path of the SARIF report, empty when none was written.
+    value: ${{ steps.dbnext.outputs.sarif-file }}
+
+runs:
+  using: composite
+  steps:
+    - name: Set up Node.js
+      if: inputs.node-version != ''
+      uses: actions/setup-node@v4
+      with:
+        node-version: ${{ inputs.node-version }}
+
+    - name: DBNext build cache key
+      id: cache-key
+      shell: bash
+      run: >-
+        node -e 'const h = require("crypto").createHash("sha256").update(require("fs").readFileSync(process.argv[1])).digest("hex");
+        console.log("key=dbnext-action-" + process.platform + "-" + process.arch + "-node" + process.versions.node.split(".")[0] + "-" + h.slice(0, 32))'
+        "$GITHUB_ACTION_PATH/package-lock.json" >> "$GITHUB_OUTPUT"
+
+    - name: Restore DBNext build dependencies
+      id: cache
+      uses: actions/cache@v4
+      with:
+        path: ${{ github.action_path }}/node_modules
+        key: ${{ steps.cache-key.outputs.key }}
+
+    - name: Install DBNext build dependencies
+      if: steps.cache.outputs.cache-hit != 'true'
+      shell: bash
+      working-directory: ${{ github.action_path }}
+      run: npm ci --no-audit --no-fund
+
+    - name: Build the DBNext CLI
+      shell: bash
+      working-directory: ${{ github.action_path }}
+      run: node esbuild.mjs --production
+
+    - name: Run DBNext
+      id: dbnext
+      shell: bash
+      env:
+        DBNEXT_PATH: ${{ inputs.path }}
+        DBNEXT_LINT: ${{ inputs.lint }}
+        DBNEXT_FAIL_ON: ${{ inputs.fail-on }}
+        DBNEXT_SARIF: ${{ inputs.sarif }}
+        DBNEXT_PR_COMMENT: ${{ inputs.pr-comment }}
+        DBNEXT_DBMAP: ${{ inputs.dbmap }}
+        DBNEXT_HTML: ${{ inputs.html }}
+        DBNEXT_TOKEN: ${{ inputs.pr-comment == 'true' && inputs.token || '' }}
+      run: node "$GITHUB_ACTION_PATH/scripts/action/run.mjs"
