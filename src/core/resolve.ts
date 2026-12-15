@@ -49,6 +49,7 @@ import {
 } from './model';
 import { camelCase, defaultTableName, naturalCompare, pascalCase, pluralize, shortName, singularize, snakeCase } from './naming';
 import { baseName, column, dirName } from './parser';
+import { cleanName, cleanText, sanitizeParseResult } from './sanitize';
 
 // ─────────────────────────────────────────────────────────────────────────────────────────────
 // Public API
@@ -1859,11 +1860,14 @@ export interface BuildModelInput {
 const MAX_WARNINGS = 500;
 
 export function buildModel(input: BuildModelInput): SchemaModel {
+  // Control characters (terminal escape sequences) never reach the model: see sanitize.ts.
+  for (const r of input.results) sanitizeParseResult(r.result);
+  const engineHints = (input.engineHints ?? []).map((x) => ({ file: x.file, hint: { ...x.hint, detail: cleanText(x.hint.detail) } }));
   const resolved = resolveSchema(input.results, { inferRelations: input.inferRelations });
-  const engines = collectEngines(input.results, input.engineHints ?? [], resolved.entities);
+  const engines = collectEngines(input.results, engineHints, resolved.entities);
   assignEngines(resolved.entities, engines);
 
-  const warnings: ScanWarning[] = [...(input.warnings ?? [])];
+  const warnings: ScanWarning[] = (input.warnings ?? []).map((w) => ({ ...w, message: cleanText(w.message) }));
   for (const r of input.results) {
     for (const w of r.result.warnings ?? []) warnings.push({ file: r.file, line: w.line, message: w.message });
   }
@@ -1872,7 +1876,7 @@ export function buildModel(input: BuildModelInput): SchemaModel {
   return {
     version: 1,
     generatedAt: (input.now ?? new Date()).toISOString(),
-    workspaceName: input.workspaceName,
+    workspaceName: cleanName(input.workspaceName),
     entities: resolved.entities,
     relations: resolved.relations,
     enums: resolved.enums,

@@ -10,6 +10,7 @@ import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { RULES, isRuleId, lintSchema, parseRuleLevel, sanitizeRuleLevels, type RuleId, type RuleLevel } from '../core/lint';
 import { FAIL_ON_VALUES, lintSummary, lintToJson, lintToSarif, lintToText, shouldFail, type FailOn } from '../core/lintReport';
 import type { SchemaModel } from '../core/model';
+import { SETTINGS_PATH, readProjectText } from './safeRead';
 
 const FORMATS = ['text', 'json', 'sarif'] as const;
 type Format = (typeof FORMATS)[number];
@@ -24,6 +25,7 @@ export const LINT_USAGE = `Usage: dbnext lint <dir> [--format text|json|sarif] [
   --help, -h       Show this help
 
 Rule levels from "dbnext.lint.rules" in <dir>/.vscode/settings.json apply too; --rule wins.
+--no-workspace-settings ignores that file (and the scan settings in it).
 `;
 
 /** Index just past a comment starting at `i`, or `i` when there is none. */
@@ -80,11 +82,39 @@ export function stripJsonc(text: string): string {
 /** `dbnext.lint.rules` from the workspace settings, if the folder has any. */
 function workspaceRules(root: string): Partial<Record<RuleId, RuleLevel>> {
   try {
-    const settings = JSON.parse(stripJsonc(readFileSync(join(root, '.vscode', 'settings.json'), 'utf8'))) as Record<string, unknown>;
+    const settings = readWorkspaceSettings(root);
     return sanitizeRuleLevels(settings['dbnext.lint.rules']);
   } catch {
     return {};
   }
+}
+
+let workspaceSettingsEnabled = true;
+
+/** `--no-workspace-settings`: every subcommand then ignores `<dir>/.vscode/settings.json`. */
+export function disableWorkspaceSettings(): void {
+  workspaceSettingsEnabled = false;
+}
+
+/**
+ * `<root>/.vscode/settings.json` as an object: JSONC (comments, trailing commas) with or without a
+ * byte order mark, read with the CLI's safe reader (regular file, at most 1 MB). `{}` when the file
+ * is missing, unreadable or invalid, or after `disableWorkspaceSettings()`; `warn` hears why an
+ * existing file was ignored.
+ */
+export function readWorkspaceSettings(root: string, warn?: (message: string) => void): Record<string, unknown> {
+  if (!workspaceSettingsEnabled) return {};
+  const { text, skipped } = readProjectText(root, SETTINGS_PATH);
+  if (skipped) warn?.(skipped);
+  if (text === undefined || !text.trim()) return {};
+  try {
+    const value: unknown = JSON.parse(stripJsonc(text));
+    if (value && typeof value === 'object' && !Array.isArray(value)) return value as Record<string, unknown>;
+  } catch {
+    // Reported below like any other unusable content.
+  }
+  warn?.(`${SETTINGS_PATH} was ignored: it is not a JSON object`);
+  return {};
 }
 
 function toolVersion(): string | undefined {

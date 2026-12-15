@@ -68,7 +68,9 @@ export async function exportInteractiveHtml(input: HtmlExportInput): Promise<vsc
   input.log.info(`Exported the interactive map to ${vscode.workspace.asRelativePath(uri)} (${Math.round(html.length / 1024)} KB).`);
   // Only local files can be handed to the browser; in vscode.dev the file lives in the virtual workspace.
   const actions = uri.scheme === 'file' ? ['Open in Browser'] : [];
-  const pick = await vscode.window.showInformationMessage(`DBNext: interactive map saved to ${vscode.workspace.asRelativePath(uri)}.`, ...actions);
+  // The link base comes from settings (workspace settings only in trusted workspaces): say where links go.
+  const links = linkBase ? ` "Go to definition" links open ${linkBase}/… (setting dbnext.export.sourceLinkBase).` : '';
+  const pick = await vscode.window.showInformationMessage(`DBNext: interactive map saved to ${vscode.workspace.asRelativePath(uri)}.${links}`, ...actions);
   if (pick === 'Open in Browser') await vscode.env.openExternal(uri);
   return uri;
 }
