@@ -25,6 +25,7 @@ export interface MapHost {
   copyMermaid(entityIds?: string[]): Promise<void>;
   saveSvg(svg: string): Promise<void>;
   copyDiffMarkdown(): Promise<void>;
+  openSql(sql: string): Promise<void>;
 }
 
 export interface ShowOptions {
@@ -34,6 +35,7 @@ export interface ShowOptions {
 }
 
 const MAX_SVG_LENGTH = 50 * 1024 * 1024;
+const MAX_SQL_LENGTH = 1024 * 1024;
 
 function createNonce(): string {
   const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
@@ -225,6 +227,9 @@ export class MapPanel implements vscode.Disposable {
         if (typeof m.svg === 'string' && m.svg.length <= MAX_SVG_LENGTH && /^\s*(?:<\?xml[^>]*>\s*)?<svg[\s>]/.test(m.svg)) {
           void this.host.saveSvg(m.svg);
         }
+        break;
+      case 'openSql':
+        if (typeof m.sql === 'string' && m.sql.length <= MAX_SQL_LENGTH) void this.host.openSql(m.sql);
         break;
     }
   }

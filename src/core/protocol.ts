@@ -76,4 +76,6 @@ export type WebviewMessage =
   /** Base64 PNG data rasterised from the SVG export. */
   | { type: 'savePng'; data: string }
   | { type: 'copyDiffMarkdown' }
-  | { type: 'showLog' };
+  | { type: 'showLog' }
+  /** Opens generated SQL (join path query) in a new untitled `sql` editor. */
+  | { type: 'openSql'; sql: string };

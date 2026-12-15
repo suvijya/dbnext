@@ -204,6 +204,11 @@ export class Toolbar {
 
   // ── Public updates ───────────────────────────────────────────────────────────────────────────
 
+  /** Adds a control (e.g. a mode toggle) just before the rescan / panel buttons. */
+  addControl(node: HTMLElement): void {
+    this.el.insertBefore(node, this.el.querySelector('.tb-end'));
+  }
+
   setZoom(scale: number): void {
     this.zoomLabel.textContent = `${Math.round(scale * 100)}%`;
   }

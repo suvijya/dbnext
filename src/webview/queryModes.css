@@ -1,0 +1,460 @@
+/* Query modes (join path, delete impact): diagram emphasis and side panel content.
+   VS Code theme variables only, so light / dark / high-contrast all work. Loaded after main.css. */
+
+:root {
+  --dbn-path: var(--vscode-focusBorder, #007fd4);
+  --dbn-fx-cascade: var(--vscode-charts-red, #e5534b);
+  --dbn-fx-blocked: var(--vscode-charts-orange, #d18616);
+  --dbn-fx-setnull: var(--vscode-charts-purple, #b180d7);
+  --dbn-fx-unknown: var(--vscode-descriptionForeground, #8a8a8a);
+}
+
+/* ── Toolbar toggle ─────────────────────────────────────────────────────────────────────────── */
+
+.tb-btn.qm-toggle.is-active {
+  border-color: var(--dbn-path);
+  background: color-mix(in srgb, var(--dbn-path) 20%, transparent);
+}
+
+/* ── Diagram ────────────────────────────────────────────────────────────────────────────────── */
+
+/* A mode drives the emphasis: the selection's dimming would fight it. */
+.diagram.qm-mode .node.dimmed,
+.diagram.qm-mode .edge.dim {
+  opacity: 1;
+}
+
+.diagram.qm-result .node:not(.qm-on) {
+  opacity: 0.22;
+}
+
+.diagram.qm-result .edge:not(.qm-edge) {
+  opacity: 0.08;
+}
+
+/* Path */
+.diagram.qm-path .node.qm-on .card-bg {
+  stroke: var(--dbn-path);
+  stroke-width: 2;
+}
+
+.diagram.qm-path .node.qm-terminal .card-bg {
+  stroke-width: 3;
+}
+
+.diagram.qm-path .edge.qm-edge .edge-line {
+  stroke: var(--dbn-path);
+  stroke-width: 3.2;
+  opacity: 1;
+}
+
+.diagram.qm-path .edge.qm-edge .edge-marker,
+.diagram.qm-path .edge.qm-edge .edge-circle {
+  stroke: var(--dbn-path);
+  stroke-width: 2;
+  opacity: 1;
+}
+
+.diagram.qm-path .edge.qm-edge .edge-label {
+  fill: var(--dbn-path);
+}
+
+/* Impact */
+.diagram.qm-impact .node.qm-impact-root .card-bg {
+  stroke: var(--vscode-foreground);
+  stroke-width: 3;
+}
+
+.diagram.qm-impact .node.qm-fx-cascade .card-bg {
+  stroke: var(--dbn-fx-cascade);
+  stroke-width: 2.4;
+}
+
+.diagram.qm-impact .node.qm-fx-blocked .card-bg {
+  stroke: var(--dbn-fx-blocked);
+  stroke-width: 2.4;
+}
+
+.diagram.qm-impact .node.qm-fx-setnull .card-bg,
+.diagram.qm-impact .node.qm-fx-setdefault .card-bg {
+  stroke: var(--dbn-fx-setnull);
+  stroke-width: 2.4;
+}
+
+.diagram.qm-impact .node.qm-fx-unknown .card-bg {
+  stroke: var(--dbn-fx-unknown);
+  stroke-width: 2;
+  stroke-dasharray: 5 3;
+}
+
+.diagram.qm-impact .node.qm-fx-indirect {
+  opacity: 0.5;
+}
+
+.diagram.qm-impact .edge.qm-edge .edge-line {
+  stroke-width: 2.6;
+  opacity: 1;
+}
+
+.diagram.qm-impact .edge.qm-edge .edge-marker,
+.diagram.qm-impact .edge.qm-edge .edge-circle {
+  stroke-width: 1.8;
+  opacity: 1;
+}
+
+.diagram.qm-impact .edge.qm-act-cascade :is(.edge-line, .edge-marker, .edge-circle) { stroke: var(--dbn-fx-cascade); }
+.diagram.qm-impact .edge.qm-act-restrict :is(.edge-line, .edge-marker, .edge-circle),
+.diagram.qm-impact .edge.qm-act-noaction :is(.edge-line, .edge-marker, .edge-circle) { stroke: var(--dbn-fx-blocked); }
+.diagram.qm-impact .edge.qm-act-setnull :is(.edge-line, .edge-marker, .edge-circle),
+.diagram.qm-impact .edge.qm-act-setdefault :is(.edge-line, .edge-marker, .edge-circle) { stroke: var(--dbn-fx-setnull); }
+.diagram.qm-impact .edge.qm-act-unknown :is(.edge-line, .edge-marker, .edge-circle) { stroke: var(--dbn-fx-unknown); }
+
+.diagram.qm-impact .edge.qm-edge-muted {
+  opacity: 0.3;
+}
+
+/* Badges over the card corner: pick order (path) or distance (impact). */
+.qm-badge {
+  pointer-events: none;
+}
+
+.qm-badge rect {
+  fill: var(--dbn-path);
+  stroke: var(--vscode-editor-background);
+  stroke-width: 1.5;
+}
+
+.qm-badge text {
+  fill: var(--vscode-button-foreground, #ffffff);
+  font-size: 11px;
+  font-weight: 700;
+}
+
+.qm-badge-root rect { fill: var(--vscode-foreground); }
+.qm-badge-root text { fill: var(--vscode-editor-background); }
+.qm-badge-cascade rect { fill: var(--dbn-fx-cascade); }
+.qm-badge-blocked rect { fill: var(--dbn-fx-blocked); }
+.qm-badge-setnull rect,
+.qm-badge-setdefault rect { fill: var(--dbn-fx-setnull); }
+.qm-badge-unknown rect,
+.qm-badge-indirect rect { fill: var(--dbn-fx-unknown); }
+.qm-badge-unknown text,
+.qm-badge-indirect text { fill: var(--vscode-editor-background); }
+
+/* ── Side panel ─────────────────────────────────────────────────────────────────────────────── */
+
+.qm-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 0 0 8px;
+}
+
+.qm-actions .btn,
+.qm-toolbar .btn {
+  padding: 3px 9px;
+  font-size: 12px;
+}
+
+.qm-actions .btn svg,
+.qm-toolbar .btn svg,
+.qm-sql-bar .btn svg {
+  width: 14px;
+  height: 14px;
+}
+
+.qm-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.qm-panel .side-section {
+  margin: 10px 0 2px;
+}
+
+.qm-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.qm-hint {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--vscode-descriptionForeground);
+}
+
+.qm-summary {
+  margin: 2px 0;
+  font-weight: 600;
+  line-height: 1.45;
+}
+
+.qm-warn {
+  color: var(--vscode-editorWarning-foreground, var(--vscode-charts-yellow, #d7a300));
+}
+
+.qm-note {
+  margin: 0;
+  padding-left: 8px;
+  border-left: 2px solid var(--dbn-card-border);
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--vscode-descriptionForeground);
+}
+
+.qm-note.qm-warn {
+  border-left-color: currentColor;
+  color: var(--vscode-editorWarning-foreground, var(--vscode-charts-yellow, #d7a300));
+}
+
+.qm-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.qm-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 100%;
+  padding: 2px 4px 2px 3px;
+  border: 1px solid var(--dbn-card-border);
+  border-radius: 12px;
+  background: var(--dbn-card-bg);
+}
+
+.qm-chip .link-inline {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.qm-chip-n {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  min-width: 16px;
+  height: 16px;
+  border-radius: 8px;
+  background: var(--dbn-path);
+  color: var(--vscode-button-foreground, #ffffff);
+  font-size: 10px;
+  font-weight: 700;
+}
+
+.qm-chip-x {
+  display: inline-flex;
+  flex: none;
+  padding: 1px;
+  border: 0;
+  border-radius: 3px;
+  background: transparent;
+  color: var(--vscode-descriptionForeground);
+  cursor: pointer;
+}
+
+.qm-chip-x svg {
+  width: 12px;
+  height: 12px;
+}
+
+.qm-chip-x:hover {
+  color: var(--vscode-foreground);
+  background: var(--vscode-toolbar-hoverBackground, var(--vscode-list-hoverBackground));
+}
+
+.qm-alts {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.qm-alt {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  padding: 4px 6px;
+  border-radius: 5px;
+  font-size: 12px;
+  line-height: 1.4;
+  cursor: pointer;
+}
+
+.qm-alt:hover {
+  background: var(--vscode-list-hoverBackground);
+}
+
+.qm-alt.is-active {
+  background: color-mix(in srgb, var(--dbn-path) 16%, transparent);
+}
+
+.qm-alt input {
+  margin: 2px 0 0;
+  accent-color: var(--dbn-path);
+}
+
+.qm-alt-text {
+  overflow-wrap: anywhere;
+}
+
+.qm-chain {
+  margin: 2px 0 0 6px;
+  padding: 0 0 0 12px;
+  list-style: none;
+  border-left: 2px solid color-mix(in srgb, var(--dbn-path) 55%, transparent);
+}
+
+.qm-chain li {
+  position: relative;
+  padding: 2px 0 8px;
+}
+
+.qm-chain li::before {
+  content: '';
+  position: absolute;
+  left: -18px;
+  top: 6px;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  border: 2px solid var(--vscode-sideBar-background, var(--vscode-editor-background));
+  background: var(--dbn-path);
+}
+
+.qm-chain li:last-child {
+  padding-bottom: 0;
+}
+
+.qm-kw {
+  display: inline-block;
+  margin-right: 6px;
+  font-family: var(--vscode-editor-font-family, monospace);
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  color: var(--dbn-path);
+}
+
+.qm-cond {
+  margin-top: 2px;
+  font-size: 11.5px;
+  overflow-wrap: anywhere;
+}
+
+.qm-traits {
+  font-size: 11px;
+  color: var(--vscode-descriptionForeground);
+}
+
+.qm-traits.is-uncertain {
+  color: var(--vscode-editorWarning-foreground, var(--vscode-descriptionForeground));
+  font-style: italic;
+}
+
+.qm-sql-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.qm-sql-bar .btn {
+  padding: 3px 9px;
+  font-size: 12px;
+}
+
+.qm-sql {
+  margin: 4px 0 0;
+  padding: 8px 10px;
+  max-height: 360px;
+  overflow: auto;
+  white-space: pre;
+  font-family: var(--vscode-editor-font-family, monospace);
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--vscode-editor-foreground, var(--vscode-foreground));
+  background: var(--vscode-textCodeBlock-background, var(--vscode-input-background));
+  border: 1px solid var(--dbn-card-border);
+  border-radius: 5px;
+}
+
+.qm-sql:focus-visible {
+  outline: 1px solid var(--dbn-selection);
+}
+
+/* Impact legend and list */
+.qm-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  font-size: 11px;
+}
+
+.qm-legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.qm-dot {
+  display: inline-block;
+  flex: none;
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: var(--dbn-fx-unknown);
+}
+
+.qm-dot-cascade { background: var(--dbn-fx-cascade); }
+.qm-dot-blocked { background: var(--dbn-fx-blocked); }
+.qm-dot-setnull,
+.qm-dot-setdefault { background: var(--dbn-fx-setnull); }
+.qm-dot-unknown { background: transparent; border: 1.5px dashed var(--dbn-fx-unknown); }
+.qm-dot-indirect { opacity: 0.5; }
+
+.qm-impact-list li.qm-impact-item {
+  display: grid;
+  grid-template-columns: 14px minmax(0, 1fr) auto;
+  column-gap: 4px;
+  align-items: baseline;
+  padding: 3px 0;
+  border-bottom: 1px solid color-mix(in srgb, var(--dbn-card-border) 55%, transparent);
+}
+
+.qm-impact-item .qm-dot {
+  align-self: center;
+}
+
+.qm-impact-item .link-inline {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.qm-effect {
+  font-size: 11px;
+  white-space: nowrap;
+  color: var(--vscode-descriptionForeground);
+}
+
+.qm-fx-text-cascade .qm-effect { color: var(--dbn-fx-cascade); }
+.qm-fx-text-blocked .qm-effect { color: var(--dbn-fx-blocked); }
+.qm-fx-text-setnull .qm-effect,
+.qm-fx-text-setdefault .qm-effect { color: var(--dbn-fx-setnull); }
+
+.qm-via {
+  grid-column: 2 / -1;
+  font-size: 11px;
+  color: var(--vscode-descriptionForeground);
+  overflow-wrap: anywhere;
+}
+
+@media (forced-colors: active) {
+  .diagram.qm-mode .node.qm-on .card-bg { stroke: Highlight; }
+  .diagram.qm-mode .edge.qm-edge .edge-line { stroke: Highlight; }
+}

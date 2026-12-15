@@ -19,6 +19,8 @@ export interface DiagramCallbacks {
   onOpenSource(entityId: string): void;
   onViewportChange(vp: Viewport): void;
   onManualMove(positions: Record<string, Pos>): void;
+  /** A table was clicked / activated with Enter; return true to replace the default selection (query modes). */
+  onNodeClick?(id: string, ev: MouseEvent | KeyboardEvent): boolean;
 }
 
 import type { Notes } from '../core/notes';
@@ -324,6 +326,7 @@ export class Diagram {
     if (!id) return;
     if (e.key === 'Enter' || e.key === ' ') {
       e.preventDefault();
+      if (this.cb.onNodeClick?.(id, e)) return;
       this.select(id);
       this.centerEntity(id, true);
       return;
@@ -418,7 +421,7 @@ export class Diagram {
       const { id, moved } = this.dragging;
       this.dragging = null;
       if (moved) this.cb.onManualMove(this.manualPositions());
-      else this.select(id);
+      else if (!this.cb.onNodeClick?.(id, e)) this.select(id);
       return;
     }
     // background click clears selection
@@ -528,6 +531,29 @@ export class Diagram {
 
     const xml = new XMLSerializer().serializeToString(out);
     return `<?xml version="1.0" encoding="UTF-8" standalone="no"?>\n${xml}`;
+  }
+
+  /**
+   * Fits the viewport to some entities (e.g. a join path). With `onlyIfHidden`, does nothing when
+   * they are all in view already and never zooms in, so it can run after every change.
+   */
+  fitEntities(ids: readonly string[], opts: { onlyIfHidden?: boolean } = {}): void {
+    const rects: Rect[] = [];
+    for (const id of ids) {
+      const entry = this.nodes.get(id);
+      const p = this.positions.get(id);
+      if (entry && p) rects.push({ x: p.x, y: p.y, width: entry.metrics.width, height: entry.metrics.height });
+    }
+    const b = boundsOf(rects);
+    if (!b) return;
+    const { w, h } = this.size();
+    const s = this.vp.scale;
+    const inView = rects.every((r) => r.x * s + this.vp.x >= 0 && r.y * s + this.vp.y >= 0 && (r.x + r.width) * s + this.vp.x <= w && (r.y + r.height) * s + this.vp.y <= h);
+    if (opts.onlyIfHidden && inView) return;
+    const pad = 56;
+    const fitScale = Math.min((w - pad * 2) / Math.max(b.width, 1), (h - pad * 2) / Math.max(b.height, 1));
+    const scale = clampScale(Math.min(fitScale, opts.onlyIfHidden ? s : 1.2));
+    this.setViewportAnimated({ x: w / 2 - (b.x + b.width / 2) * scale, y: h / 2 - (b.y + b.height / 2) * scale, scale }, true);
   }
 
   centerPointOf(id: string): Pos | null {
