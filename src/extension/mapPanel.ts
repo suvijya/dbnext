@@ -25,6 +25,7 @@ export interface MapHost {
   copyMermaid(entityIds?: string[]): Promise<void>;
   saveSvg(svg: string): Promise<void>;
   copyDiffMarkdown(): Promise<void>;
+  generateCode(entityIds?: string[]): Promise<void>;
 }
 
 export interface ShowOptions {
@@ -216,6 +217,11 @@ export class MapPanel implements vscode.Disposable {
       case 'copyText': {
         const ids = Array.isArray(m.entityIds) ? m.entityIds.filter((x): x is string => typeof x === 'string') : undefined;
         if (m.format === 'dbml' || m.format === 'plantuml') void this.host.copyText(m.format, ids);
+        break;
+      }
+      case 'generateCode': {
+        const ids = Array.isArray(m.entityIds) ? m.entityIds.filter((x): x is string => typeof x === 'string') : undefined;
+        void this.host.generateCode(ids);
         break;
       }
       case 'savePng':

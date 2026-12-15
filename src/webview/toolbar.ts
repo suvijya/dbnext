@@ -37,7 +37,7 @@ export interface ToolbarCallbacks {
   onTogglePanel(): void;
 }
 
-export type ExportKind = 'markdown' | 'mermaid' | 'svg' | 'png' | 'dbml' | 'plantuml';
+export type ExportKind = 'markdown' | 'mermaid' | 'svg' | 'png' | 'dbml' | 'plantuml' | 'code';
 
 export class Toolbar {
   readonly el: HTMLElement;
@@ -144,6 +144,7 @@ export class Toolbar {
       this.menuItem('Copy DBML (visible)', 'copy', () => this.pick('dbml')),
       this.menuItem('Copy PlantUML (visible)', 'copy', () => this.pick('plantuml')),
       this.menuItem('Save SVG…', 'download', () => this.pick('svg')),
+      this.menuItem('Generate code (visible)…', 'file', () => this.pick('code')),
     );
     exportGroup.append(this.exportBtn, this.exportPopover);
 

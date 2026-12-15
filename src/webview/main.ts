@@ -465,6 +465,7 @@ class App {
     else if (kind === 'dbml' || kind === 'plantuml') post({ type: 'copyText', format: kind, ...this.visibleSubset() });
     else if (kind === 'png') this.exportPng();
     else if (kind === 'mermaid') post({ type: 'copyMermaid', ...this.visibleSubset() });
+    else if (kind === 'code') post({ type: 'generateCode', ...this.visibleSubset() });
     else post({ type: 'exportSvg', svg: this.diagram.buildExportSvg() });
   }
 

@@ -192,6 +192,11 @@
         "command": "dbnext.showLog",
         "title": "Show Scan Log",
         "category": "DBNext"
+      },
+      {
+        "command": "dbnext.generateCode",
+        "title": "Generate Code from Schema…",
+        "category": "DBNext"
       }
     ],
     "viewsContainers": {

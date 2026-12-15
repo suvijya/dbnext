@@ -130,6 +130,8 @@ function emitModel(code: Code, classes: readonly PyClass[], c: PyClass, app: str
 
   const columns: Column[] = [];
   let hasExplicitPk = false;
+  /** Field name → database column (`author` → `author_id`): Meta options and composite keys name fields. */
+  const fieldColumns = new Map<string, string>();
 
   for (const mem of members) {
     const kind = fieldKind(mem);
@@ -144,6 +146,7 @@ function emitModel(code: Code, classes: readonly PyClass[], c: PyClass, app: str
     }
     if (kind === 'fk' || kind === 'o2o') {
       const colName = dbColumn ?? `${mem.name}_id`;
+      fieldColumns.set(mem.name, colName);
       const primary = namedBool(args, 'primary_key') === true || namedBool(args, 'parent_link') === true;
       if (primary) hasExplicitPk = true;
       columns.push(
@@ -162,7 +165,8 @@ function emitModel(code: Code, classes: readonly PyClass[], c: PyClass, app: str
     if (mem.callBase === 'AutoField' || mem.callBase === 'BigAutoField' || mem.callBase === 'SmallAutoField') hasExplicitPk = true;
     const primary = namedBool(args, 'primary_key') === true;
     if (primary) hasExplicitPk = true;
-    const col = column(dbColumn ?? mem.name, typeName(mem.callBase), {
+    fieldColumns.set(mem.name, dbColumn ?? mem.name);
+    const col = column(dbColumn ?? mem.name, fieldType(mem, args), {
       nullable: nullable && !primary,
       primaryKey: primary,
       unique: namedBool(args, 'unique') === true,
@@ -178,6 +182,19 @@ function emitModel(code: Code, classes: readonly PyClass[], c: PyClass, app: str
       if (/^[A-Z]/.test(enumName)) col.enumRef = enumName;
     }
     columns.push(col);
+  }
+
+  // Django 5.2: `pk = models.CompositePrimaryKey("a", "b")`.
+  const composite = members.find((m) => m.callBase === 'CompositePrimaryKey' && m.callOpen !== undefined);
+  if (composite) {
+    for (const p of code.args(composite.callOpen!).positional) {
+      const field = stringValue(p.text);
+      const col = field ? columns.find((x) => x.name === (fieldColumns.get(field) ?? field)) : undefined;
+      if (!col) continue;
+      col.primaryKey = true;
+      col.nullable = false;
+      hasExplicitPk = true;
+    }
   }
 
   const abstract = meta.abstract;
@@ -198,10 +215,21 @@ function emitModel(code: Code, classes: readonly PyClass[], c: PyClass, app: str
   if (app) entity.group = app;
   if (abstract) entity.abstract = true;
   if (extendsBases.length) entity.extends = extendsBases;
-  if (meta.indexes.length) entity.indexes = meta.indexes;
+  if (meta.indexes.length) {
+    entity.indexes = meta.indexes.map((ix) => ({ ...ix, columns: ix.columns.map((f) => fieldColumns.get(f) ?? f) }));
+  }
   const comment = meta.comment ?? docstring(code, c);
   if (comment) entity.comment = comment;
   res.entities.push(entity);
+}
+
+/** Column type of a scalar field; `ArrayField(models.TextField())` keeps its element type. */
+function fieldType(mem: PyMember, args: ReturnType<Code['args']>): string {
+  if (mem.callBase === 'ArrayField') {
+    const inner = /(\w+)\s*\(/.exec(positionalText(args, 0) ?? namedText(args, 'base_field') ?? '');
+    if (inner) return `ArrayField(${typeName(inner[1])})`;
+  }
+  return typeName(mem.callBase);
 }
 
 function fkRelation(

@@ -76,4 +76,6 @@ export type WebviewMessage =
   /** Base64 PNG data rasterised from the SVG export. */
   | { type: 'savePng'; data: string }
   | { type: 'copyDiffMarkdown' }
-  | { type: 'showLog' };
+  | { type: 'showLog' }
+  /** Opens "Generate Code from Schema…" for entityIds (the visible tables), or all tables. */
+  | { type: 'generateCode'; entityIds?: string[] };
