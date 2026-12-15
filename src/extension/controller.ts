@@ -19,6 +19,7 @@ import { MapPanel, type MapHost } from './mapPanel';
 import { Scanner, excludeMatcher, type ScanOutput } from './scanner';
 import { StatusBar } from './statusBar';
 import { SchemaTreeProvider, isSchemaNode, sourceOf, type SchemaNode } from './treeView';
+import { registerChatFeatures } from './ai';
 
 const LAYOUT_KEY = 'dbnext.layout';
 const AUTO_OPENED_KEY = 'dbnext.autoOpened';
@@ -102,6 +103,7 @@ export class Controller implements MapHost, vscode.Disposable {
       vscode.workspace.onDidChangeConfiguration((e) => this.onConfigChange(e)),
       vscode.workspace.onDidChangeWorkspaceFolders(() => this.requestScan({ delay: 300, clearCache: true })),
       ...this.registerCommands(),
+      registerChatFeatures({ schema: () => this.model, status: () => this.status, notes: () => this.notes, resolveFile: (file) => this.resolveFile(file), extensionUri: context.extensionUri, error: (m, e) => this.log.error(m, e) }),
     );
   }
 
