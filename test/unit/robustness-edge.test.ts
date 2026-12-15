@@ -121,8 +121,12 @@ describe('Code.closing on large and unbalanced input', () => {
     expect(c.closing(20)).toBe(25);
     expect(c.closing(0)).toBe(-1);
     const half = new Code('foo('.repeat(100_000), 'js'); // half-typed file: 100k unclosed calls
+    // Time the matcher alone: 100k `expect` calls inside the loop cost far more than the 100k lookups themselves.
+    const results: number[] = [];
     const t0 = cpuMs();
-    for (let i = 3; i < half.text.length; i += 4) expect(half.closing(i)).toBe(-1);
-    expect(cpuMs() - t0).toBeLessThan(1000);
+    for (let i = 3; i < half.text.length; i += 4) results.push(half.closing(i));
+    const elapsed = cpuMs() - t0;
+    expect(results.filter((r) => r !== -1)).toEqual([]);
+    expect(elapsed).toBeLessThan(1000);
   });
 });
