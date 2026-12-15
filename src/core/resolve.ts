@@ -47,6 +47,7 @@ import {
   type SourceRef,
   type SourceSummary,
 } from './model';
+import { applyAppleModelRules } from './appleModels';
 import { camelCase, defaultTableName, naturalCompare, pascalCase, pluralize, shortName, singularize, snakeCase } from './naming';
 import { baseName, column, dirName } from './parser';
 import { cleanName, cleanText, sanitizeParseResult } from './sanitize';
@@ -1647,7 +1648,8 @@ const byName = (a: { schema?: string; name: string }, b: { schema?: string; name
 /** Merges the parse results of all files into entities, relations and enums. */
 export function resolveSchema(results: readonly FileResult[], options: ResolveOptions = {}): ResolvedSchema {
   const warnings: ScanWarning[] = [];
-  const works = prepare(results, warnings);
+  // Core Data model versions and SwiftData schema versions / relationships spread over several files.
+  const works = prepare(applyAppleModelRules(results, warnings), warnings);
 
   const defs = new Store('definition');
   const migs = new Store('migration');

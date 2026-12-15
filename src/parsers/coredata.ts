@@ -21,9 +21,14 @@
  *    table per entity hierarchy, whether the parent is `abstract` or not
  * `usesScalarValueType` only changes the generated Swift / Objective-C property type, not storage.
  *
+ * A versioned model (`Model.xcdatamodeld/Model.xcdatamodel`, `Model 2.xcdatamodel`…) has one
+ * `contents` file per version. The bundle's `.xccurrentversion` plist is read too: it names the
+ * current version, and the resolver keeps only that one (see core/appleModels.ts).
+ *
  * Pure, synchronous TypeScript — no Node APIs. Never throws.
  */
 
+import type { AppleParseResult } from '../core/appleModels';
 import type { Column, IndexDef, ParseResult, RawEntity, RawRelation, SourceFile } from '../core/model';
 import { shortName } from '../core/naming';
 import { column, sourceRef, type SchemaParser } from '../core/parser';
@@ -58,7 +63,28 @@ interface Ent {
   rels: Rel[];
 }
 
+const CURRENT_VERSION_FILE = /(?:^|\/)\.xccurrentversion$/i;
+const XML_ENTITIES: Readonly<Record<string, string>> = { lt: '<', gt: '>', amp: '&', quot: '"', apos: "'" };
+
+/** `.xcdatamodeld/.xccurrentversion`: `<key>_XCCurrentVersionName</key><string>Model 2.xcdatamodel</string>`. */
+function parseCurrentVersion(file: SourceFile): ParseResult {
+  const result: AppleParseResult = { origin: 'definition', entities: [], relations: [], enums: [] };
+  const text = file.text.replace(/<!--[\s\S]*?-->/g, (c) => c.replace(/[^\n]/g, ' '));
+  const m = /<key>\s*_XCCurrentVersionName\s*<\/key>\s*<string>([^<]*)<\/string>/.exec(text);
+  const name = m?.[1]
+    .replace(/&(lt|gt|amp|quot|apos);/g, (_x, e: string) => XML_ENTITIES[e] ?? '')
+    .trim()
+    .replace(/\.xcdatamodel$/i, '');
+  if (!m || !name) return result;
+  const line = text.slice(0, m.index).split('\n').length - 1;
+  // The engine hint keeps the result (parse results without output are dropped); the version goes to the resolver.
+  result.engines = [{ engine: 'sqlite', line, detail: `Core Data model, current version "${name}"` }];
+  result.apple = { coreDataCurrentVersion: name };
+  return result;
+}
+
 function parse(file: SourceFile): ParseResult {
+  if (CURRENT_VERSION_FILE.test(file.path)) return parseCurrentVersion(file);
   const result: ParseResult = { origin: 'definition', entities: [], relations: [], enums: [] };
   const root = parseXml(file.text);
   const model = root.children.find((c) => c.name === 'model');
@@ -271,14 +297,15 @@ function entityIndexes(file: SourceFile, node: XmlNode, columns: Column[]): Inde
 
 function detect(file: SourceFile): boolean {
   const t = file.text;
+  if (CURRENT_VERSION_FILE.test(file.path)) return t.includes('_XCCurrentVersionName');
   return t.includes('<model') && t.includes('<entity');
 }
 
 export const coredataParser: SchemaParser = {
   kind: 'coredata',
-  // `contents` has no extension; `filePatterns` keeps every other extension-less file out.
+  // `contents` and `.xccurrentversion` have no extension; `filePatterns` keeps every other extension-less file out.
   extensions: [''],
-  filePatterns: ['**/*.xcdatamodel/contents'],
+  filePatterns: ['**/*.xcdatamodel/contents', '**/*.xcdatamodeld/.xccurrentversion'],
   detect,
   parse,
 };

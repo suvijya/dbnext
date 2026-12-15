@@ -202,3 +202,78 @@ describe('Core Data end to end', () => {
     expect(m.engines.map((e) => e.id)).toEqual(['sqlite']);
   });
 });
+
+describe('Core Data model versions (.xcdatamodeld)', () => {
+  const BUNDLE = 'App/Model.xcdatamodeld';
+  const plist = (name: string) =>
+    `<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n<plist version="1.0">\n<dict>\n\t<key>_XCCurrentVersionName</key>\n\t<string>${name}</string>\n</dict>\n</plist>\n`;
+  const V1 = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<model type="com.apple.IDECoreDataModeler.DataModel" documentVersion="1.0">
+    <entity name="Note" representedClassName="Note" syncable="YES">
+        <attribute name="title" optional="YES" attributeType="String"/>
+        <attribute name="body" optional="YES" attributeType="String"/>
+        <attribute name="legacyFlag" optional="YES" attributeType="Boolean" usesScalarValueType="YES"/>
+    </entity>
+    <entity name="OldThing" representedClassName="OldThing" syncable="YES">
+        <attribute name="x" optional="YES" attributeType="String"/>
+    </entity>
+</model>
+`;
+  const V2 = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<model type="com.apple.IDECoreDataModeler.DataModel" documentVersion="1.0">
+    <entity name="Note" representedClassName="Note" syncable="YES">
+        <attribute name="title" attributeType="String" defaultValueString=""/>
+        <attribute name="content" optional="YES" attributeType="String"/>
+    </entity>
+</model>
+`;
+  const V3 = V2.replace('<attribute name="content"', '<attribute name="pinned" optional="YES" attributeType="Boolean"/>\n        <attribute name="content"');
+  const files = (extra: Record<string, string> = {}) => ({
+    [`${BUNDLE}/Model.xcdatamodel/contents`]: V1,
+    [`${BUNDLE}/Model 2.xcdatamodel/contents`]: V2,
+    ...extra,
+  });
+  const summary = (m: SchemaModel) => m.entities.map((e) => `${e.name}(${e.columns.map((c) => c.name).join(',')})`);
+
+  it('reads the current version from .xccurrentversion', () => {
+    const path = `${BUNDLE}/.xccurrentversion`;
+    expect(globToRegExp(includePatterns(registry)).test(path)).toBe(true);
+    expect(globToRegExp(includePatterns(registry)).test('App/.xccurrentversion')).toBe(false);
+    expect(coredataParser.detect({ path, text: plist('Model 2.xcdatamodel') })).toBe(true);
+    expect(coredataParser.detect({ path, text: '<plist><dict/></plist>' })).toBe(false);
+    const r = parseFile({ path, text: plist('Model 2.xcdatamodel') }, registry).results;
+    expect(r.map((x) => [x.kind, x.result.entities.length])).toEqual([['coredata', 0]]);
+    expect(r[0].result).toMatchObject({ apple: { coreDataCurrentVersion: 'Model 2' } });
+  });
+
+  it('keeps only the current version: removed entities and attributes do not come back (repro cd1)', () => {
+    const m = model(files({ [`${BUNDLE}/.xccurrentversion`]: plist('Model 2.xcdatamodel') }));
+    expect(summary(m)).toEqual(['Note(title,content)']);
+    expect(m.entities[0].columns.find((c) => c.name === 'title')).toMatchObject({ nullable: false, default: '' });
+    expect(m.entities[0].files).toEqual([`${BUNDLE}/Model 2.xcdatamodel/contents`]);
+    expect(m.warnings).toEqual([]);
+  });
+
+  it('honours a current version that is not the newest one', () => {
+    const m = model(files({ [`${BUNDLE}/.xccurrentversion`]: plist('Model.xcdatamodel') }));
+    expect(summary(m)).toEqual(['Note(title,body,legacyFlag)', 'OldThing(x)']);
+  });
+
+  it('falls back to the highest version number, with a warning, when .xccurrentversion is missing', () => {
+    const m = model(files({ [`${BUNDLE}/Model 10.xcdatamodel/contents`]: V3, [`${BUNDLE}/Model 3.xcdatamodel/contents`]: V2 }));
+    expect(summary(m)).toEqual(['Note(title,pinned,content)']);
+    expect(m.warnings).toEqual([expect.objectContaining({ file: `${BUNDLE}/Model 10.xcdatamodel/contents`, message: expect.stringMatching(/4 versions but no \.xccurrentversion.*"Model 10"/) })]);
+  });
+
+  it('warns when .xccurrentversion names a version that is not there', () => {
+    const m = model(files({ [`${BUNDLE}/.xccurrentversion`]: plist('Model 7.xcdatamodel') }));
+    expect(summary(m)).toEqual(['Note(title,content)']);
+    expect(m.warnings).toEqual([expect.objectContaining({ file: `${BUNDLE}/.xccurrentversion`, message: expect.stringContaining('"Model 7"') })]);
+  });
+
+  it('leaves single-version models and separate bundles alone', () => {
+    const m = model({ [`${BUNDLE}/Model.xcdatamodel/contents`]: V1, 'Other/Store.xcdatamodeld/Store.xcdatamodel/contents': V2.replace(/Note/g, 'Entry') });
+    expect(summary(m).sort()).toEqual(['Entry(title,content)', 'Note(title,body,legacyFlag)', 'OldThing(x)']);
+    expect(m.warnings).toEqual([]);
+  });
+});

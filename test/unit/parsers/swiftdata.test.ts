@@ -293,3 +293,272 @@ struct Address: Codable, Hashable {
     expect(m.engines.map((e) => e.id)).toEqual(['sqlite']);
   });
 });
+
+/** Relations of a model as comparable tuples: [from, fromColumns, to, cardinality, onDelete]. */
+function relTuples(m: SchemaModel): (string | null)[][] {
+  const name = (id: string) => m.entities.find((e) => e.id === id)?.name ?? id;
+  return m.relations.map((r) => [name(r.from), r.fromColumns.join(','), name(r.to), r.cardinality, r.onDelete ?? null]);
+}
+const columnsOf = (m: SchemaModel, n: string) => m.entities.find((e) => e.name === n)!.columns.map((c) => c.name);
+
+describe('SwiftData schema versions (VersionedSchema)', () => {
+  const V1 = `enum SchemaV1: VersionedSchema {
+    static var versionIdentifier = Schema.Version(1, 0, 0)
+    static var models: [any PersistentModel.Type] { [Trip.self, Note.self] }
+
+    @Model
+    final class Trip {
+        var name: String
+        var legacyNotes: String?
+        init(name: String) { self.name = name }
+    }
+
+    @Model
+    final class Note {
+        var text: String = ""
+        init() {}
+    }
+}
+`;
+  const V2 = `enum SchemaV2: VersionedSchema {
+    static var versionIdentifier = Schema.Version(2, 0, 0)
+    static var models: [any PersistentModel.Type] { [Trip.self] }
+
+    @Model
+    final class Trip {
+        @Attribute(.unique) var name: String
+        var startDate: Date
+        init(name: String, startDate: Date) { self.name = name; self.startDate = startDate }
+    }
+}
+`;
+
+  it('keeps only the version a top-level typealias points to (one file)', () => {
+    const r = parse(`import SwiftData\n\n${V1}\n${V2}\ntypealias Trip = SchemaV2.Trip\n`);
+    expect(r.entities.map((e) => e.name)).toEqual(['Trip']); // SchemaV1.Note was removed in V2
+    expect(cols(r.entities[0])).toEqual(['name', 'startDate']);
+    expect(col(r.entities[0], 'name').unique).toBe(true);
+  });
+
+  it('else keeps the highest versionIdentifier, whatever the declaration order', () => {
+    const r = parse(`import SwiftData\n\n${V2}\n${V1}\n`);
+    expect(r.entities.map((e) => e.name)).toEqual(['Trip']);
+    expect(cols(r.entities[0])).toEqual(['name', 'startDate']);
+  });
+
+  it('else keeps the last declared version', () => {
+    const r = parse(`import SwiftData\n\n${V1.replace(/.*versionIdentifier.*\n/, '')}\n${V2.replace(/.*versionIdentifier.*\n/, '')}\n`);
+    expect(cols(entity(r, 'Trip'))).toEqual(['name', 'startDate']);
+  });
+
+  it('keeps models of an older schema that a typealias or a models list names', () => {
+    const v2 = V2.replace('[Trip.self]', '[Trip.self, SchemaV1.Note.self]');
+    expect(parse(`import SwiftData\n${V1}\n${v2}`).entities.map((e) => e.name)).toEqual(['Note', 'Trip']);
+    expect(parse(`import SwiftData\n${V1}\n${V2}\ntypealias Note = SchemaV1.Note\n`).entities.map((e) => e.name)).toEqual(['Note', 'Trip']);
+  });
+
+  it('prefers a top-level @Model class over frozen copies in VersionedSchema enums', () => {
+    const r = parse(`import SwiftData\n${V1}\n@Model final class Trip {\n    var name: String\n    var rating: Int = 0\n    init(name: String) { self.name = name }\n}\n`);
+    expect(r.entities.map((e) => e.name)).toEqual(['Trip']);
+    expect(cols(r.entities[0])).toEqual(['name', 'rating']);
+  });
+
+  it('does not mix relations of two versions of the same models', () => {
+    const r = parse(`import SwiftData
+enum SchemaV1: VersionedSchema {
+    static var versionIdentifier = Schema.Version(1, 0, 0)
+    @Model final class Trip { var name = ""; var stops: [Stop] = []; init() {} }
+    @Model final class Stop { var city = ""; var trip: Trip?; init() {} }
+}
+enum SchemaV2: VersionedSchema {
+    static var versionIdentifier = Schema.Version(2, 0, 0)
+    @Model final class Trip { var name = ""; @Relationship(deleteRule: .cascade, inverse: \\Stop.trip) var stops: [Stop] = []; init() {} }
+    @Model final class Stop { var city = ""; var trip: Trip?; init() {} }
+}
+`);
+    expect(r.entities.map((e) => e.name)).toEqual(['Trip', 'Stop']);
+    expect(r.relations.map((x) => [x.from.model, x.cardinality, x.onDelete ?? null])).toEqual([
+      ['Trip', 'one-to-many', 'CASCADE'],
+      ['Stop', 'many-to-one', 'CASCADE'],
+    ]);
+  });
+
+  it('applies the same rule across files: one file per version (repro swift3)', () => {
+    const m = model({
+      'App/Schema/SchemaV1.swift': `import Foundation\nimport SwiftData\n\n${V1}`,
+      'App/Schema/SchemaV2.swift': `import Foundation\nimport SwiftData\n\n${V2}\ntypealias Trip = SchemaV2.Trip\n`,
+    });
+    expect(m.entities.map((e) => e.name)).toEqual(['Trip']);
+    const trip = m.entities[0];
+    expect(trip.columns.map((c) => [c.name, c.unique])).toEqual([['name', true], ['startDate', false]]);
+    expect(trip.files).toEqual(['App/Schema/SchemaV2.swift']);
+  });
+
+  it('reads version identifiers of schema files without models (extension pattern)', () => {
+    const m = model({
+      'App/Schema/Versions.swift': `import SwiftData
+enum SchemaV1: VersionedSchema {
+    static var versionIdentifier: Schema.Version { Schema.Version(1, 0, 0) }
+    static var models: [any PersistentModel.Type] { [Trip.self] }
+}
+enum SchemaV2: VersionedSchema {
+    static let versionIdentifier: Schema.Version = .init(2, 0, 0)
+    static var models: [any PersistentModel.Type] { [Trip.self] }
+}
+`,
+      // File names sort the wrong way round on purpose: the version identifiers decide.
+      'App/Models/A_TripV2.swift': 'import SwiftData\nextension SchemaV2 {\n    @Model final class Trip { var name = ""; var rating = 0; init() {} }\n}\n',
+      'App/Models/B_TripV1.swift': 'import SwiftData\nextension SchemaV1 {\n    @Model final class Trip { var name = ""; init() {} }\n}\n',
+    });
+    expect(m.entities.map((e) => e.name)).toEqual(['Trip']);
+    expect(m.entities[0].columns.map((c) => c.name)).toEqual(['name', 'rating']);
+    expect(m.entities[0].files).toEqual(['App/Models/A_TripV2.swift']);
+  });
+});
+
+describe('SwiftData relationships across files', () => {
+  const author = 'import SwiftData\n\n@Model final class Author {\n    var name: String\n    var books: [Book] = []\n    init(name: String) { self.name = name }\n}\n';
+  const book = 'import SwiftData\n\n@Model final class Book {\n    var title: String\n    var authors: [Author] = []\n    init(title: String) { self.title = title }\n}\n';
+
+  it('pairs a many-to-many whose sides are in two files like in one file (repros swift5 / swift5b)', () => {
+    const split = model({ 'App/Author.swift': author, 'App/Book.swift': book });
+    const single = model({ 'App/All.swift': author + book.replace('import SwiftData\n', '') });
+    expect(relTuples(split)).toEqual([['Author', '', 'Book', 'many-to-many', null]]);
+    expect(relTuples(split)).toEqual(relTuples(single));
+  });
+
+  it('pairs an explicit inverse with the property of the other file (repro swift4)', () => {
+    const files = {
+      'App/User.swift': `import SwiftData
+
+@Model final class User {
+    var name: String
+    @Relationship(deleteRule: .cascade, inverse: \\Profile.user) var profile: Profile?
+    @Relationship(deleteRule: .cascade, inverse: \\Post.author) var posts: [Post] = []
+    @Relationship(inverse: \\Tag.users) var tags: [Tag] = []
+    init(name: String) { self.name = name }
+}
+`,
+      'App/Others.swift': `import SwiftData
+
+@Model final class Profile {
+    var bio: String
+    var user: User?
+    init(bio: String) { self.bio = bio }
+}
+
+@Model final class Post {
+    var title: String
+    var author: User?
+    init(title: String) { self.title = title }
+}
+
+@Model final class Tag {
+    var label: String
+    var users: [User] = []
+    init(label: String) { self.label = label }
+}
+`,
+    };
+    const m = model(files);
+    expect(relTuples(m).sort()).toEqual([
+      ['Post', 'author', 'User', 'many-to-one', 'CASCADE'],
+      ['Profile', 'user', 'User', 'one-to-one', 'CASCADE'],
+      ['Tag', '', 'User', 'many-to-many', null],
+    ]);
+    expect(columnsOf(m, 'User')).toEqual(['name']);
+    const single = model({ 'App/All.swift': files['App/Others.swift'] + files['App/User.swift'].replace('import SwiftData\n', '') });
+    expect(relTuples(single).sort()).toEqual(relTuples(m).sort());
+  });
+
+  it('keeps the key of a one-to-one on one side only (repro swift1)', () => {
+    const files = {
+      'App/Models/Trip.swift': 'import SwiftData\n\n@Model final class Trip {\n    var name: String\n    var livingAccommodation: LivingAccommodation?\n    init(name: String) { self.name = name }\n}\n',
+      'App/Models/Living.swift': 'import SwiftData\n\n@Model final class LivingAccommodation {\n    var address: String\n    var trip: Trip?\n    init(address: String) { self.address = address }\n}\n',
+    };
+    const m = model(files);
+    expect(relTuples(m)).toEqual([['LivingAccommodation', 'trip', 'Trip', 'one-to-one', null]]);
+    expect(columnsOf(m, 'Trip')).toEqual(['name']);
+    expect(columnsOf(m, 'LivingAccommodation')).toEqual(['address', 'trip']);
+  });
+
+  it('moves the key to the required side, even when that side names the inverse', () => {
+    const m = model({
+      'App/A_User.swift': 'import SwiftData\n\n@Model final class User {\n    var name: String\n    @Relationship(inverse: \\Card.owner) var card: Card\n    var age: Int = 0\n    init() { name = ""; card = Card() }\n}\n',
+      'App/B_Card.swift': 'import SwiftData\n\n@Model final class Card {\n    var number: String = ""\n    var owner: User?\n    init() {}\n}\n',
+    });
+    expect(relTuples(m)).toEqual([['User', 'card', 'Card', 'one-to-one', null]]);
+    expect(columnsOf(m, 'User')).toEqual(['name', 'card', 'age']); // in declaration order
+    expect(columnsOf(m, 'Card')).toEqual(['number']);
+  });
+
+  it('pairs a to-many with the only to-one pointing back, with ON DELETE from the parent', () => {
+    const m = model({
+      'App/Folder.swift': 'import SwiftData\n\n@Model final class Folder {\n    var name = ""\n    @Relationship(deleteRule: .cascade) var notes: [Note] = []\n    init() {}\n}\n',
+      'App/Note.swift': 'import SwiftData\n\n@Model final class Note {\n    var text = ""\n    var folder: Folder?\n    init() {}\n}\n',
+    });
+    expect(relTuples(m)).toEqual([['Note', 'folder', 'Folder', 'many-to-one', 'CASCADE']]);
+  });
+
+  it('leaves ambiguous pairs alone', () => {
+    const m = model({
+      'App/Person.swift': 'import SwiftData\n\n@Model final class Person {\n    var name = ""\n    var home: City?\n    var work: City?\n    init() {}\n}\n',
+      'App/City.swift': 'import SwiftData\n\n@Model final class City {\n    var name = ""\n    var people: [Person] = []\n    init() {}\n}\n',
+    });
+    expect(relTuples(m).sort()).toEqual([
+      ['Person', 'home', 'City', 'many-to-one', null],
+      ['Person', 'work', 'City', 'many-to-one', null],
+    ]);
+  });
+});
+
+describe('SwiftData enums and inferred types', () => {
+  it('emits only enums that stored properties use: never CodingKeys, error enums or @ModelActor types (repros swift1 / swift2)', () => {
+    const m = model({
+      'App/A.swift': 'import SwiftData\n\n@Model final class Author: Codable {\n    var name: String\n    var kind: Kind = .person\n    enum Kind: String, Codable { case person, company }\n    enum CodingKeys: CodingKey { case name, kind }\n    required init(from decoder: Decoder) throws { name = "" }\n}\n',
+      'App/B.swift': 'import SwiftData\n\n@Model final class Book: Codable {\n    var title: String\n    enum CodingKeys: CodingKey { case title }\n    enum LoadError: Error { case missing }\n    required init(from decoder: Decoder) throws { title = "" }\n}\n',
+      'App/DataHandler.swift': 'import SwiftData\n\n@ModelActor\nactor DataHandler {\n    enum ImportError: Error { case badFormat }\n}\n',
+    });
+    expect(m.enums.map((e) => [e.name, e.values])).toEqual([['Kind', ['person', 'company']]]);
+    expect(m.entities.map((e) => e.name).sort()).toEqual(['Author', 'Book']);
+    expect(swiftdataParser.detect({ path: 'DataHandler.swift', text: 'import SwiftData\n@ModelActor\nactor DataHandler {}\n' })).toBe(false);
+  });
+
+  it('infers types of unannotated properties from simple initializers (repro swift6)', () => {
+    const r = parse(`import SwiftData
+@Model final class Folder {
+    var name = ""
+    var items = [Item]()
+    var tags = [String]()
+    var counts = [String: Int]()
+    var more = Array<Item>()
+    var created = Date.now
+    var id = UUID()
+    var done = false
+    var score = 0.5
+    var size = 0
+    var other = .init()
+    init() {}
+}
+@Model final class Item {
+    var title = ""
+    var folder: Folder?
+    init() {}
+}
+`);
+    const f = entity(r, 'Folder');
+    expect(f.columns.map((c) => [c.name, c.type, !!c.isArray])).toEqual([
+      ['name', 'String', false],
+      ['tags', 'String', true],
+      ['counts', '[String:Int]', false],
+      ['created', 'Date', false],
+      ['id', 'UUID', false],
+      ['done', 'Bool', false],
+      ['score', 'Double', false],
+      ['size', 'Int', false],
+      ['other', '', false],
+    ]);
+    expect(r.relations.find((x) => x.from.model === 'Folder' && x.navigation === 'items')).toMatchObject({ to: { model: 'Item' }, cardinality: 'one-to-many', toColumns: ['folder'] });
+    expect(r.relations.find((x) => x.navigation === 'more')).toMatchObject({ to: { model: 'Item' } });
+  });
+});

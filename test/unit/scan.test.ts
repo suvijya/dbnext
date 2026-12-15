@@ -70,6 +70,23 @@ describe('globs', () => {
       expect(excluded.test(p), p).toBe(false);
     }
   });
+
+  it('default excludes skip Swift / iOS dependency checkouts (SwiftPM, Carthage, CocoaPods)', () => {
+    const excluded = globToRegExp(DEFAULT_EXCLUDES);
+    for (const p of [
+      '.build/checkouts/SomeKit/Sources/SomeKit/Cache.swift',
+      'Packages/Feature/.build/checkouts/Lib/Model.swift',
+      'Carthage/Checkouts/Lib/Lib/Store.xcdatamodeld/Store.xcdatamodel/contents',
+      'Carthage/Build/Lib.framework/Models.swift',
+      'ios/Pods/Realm/Sources/Object.swift',
+      'ci/SourcePackages/checkouts/Lib/Sources/Lib/Item.swift',
+    ]) {
+      expect(excluded.test(p), p).toBe(true);
+    }
+    for (const p of ['Sources/App/Item.swift', 'App/Model.xcdatamodeld/Model.xcdatamodel/contents', 'App/Model.xcdatamodeld/.xccurrentversion', 'Carthage/Cartfile']) {
+      expect(excluded.test(p), p).toBe(false);
+    }
+  });
 });
 
 describe('prioritisation', () => {
