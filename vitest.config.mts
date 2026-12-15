@@ -8,7 +8,10 @@ export default defineConfig({
     environment: 'node',
     // One process per test file: robustness-edge.test.ts measures its time limits in process CPU time.
     pool: 'forks',
-    testTimeout: 20000,
+    // Hang guards, not speed limits: the CLI and GitHub Action tests start node and git processes, which
+    // can take well over 10 s while 100+ test files share the cores. Speed is checked in the 'timing' project.
+    testTimeout: 60000,
+    hookTimeout: 60000,
     projects: [
       {
         extends: true,
