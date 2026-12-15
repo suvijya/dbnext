@@ -2,6 +2,16 @@ import { describe, expect, it } from 'vitest';
 import type { ParseResult, SourceKind } from '../../src/core/model';
 import { parsers } from '../../src/parsers';
 
+/**
+ * CPU milliseconds this test process has used. The time limits below measure work done, not wall-clock time:
+ * vitest runs each test file in its own process (the `forks` pool, set in vitest.config.mts), so this counts only
+ * this file's work and is not inflated when the full suite's other files compete for the machine's cores.
+ */
+const cpuMs = (): number => {
+  const { user, system } = process.cpuUsage();
+  return (user + system) / 1000;
+};
+
 /** One small, realistic file per technology. */
 const SAMPLES: Record<SourceKind, { path: string; text: string }> = {
   sql: { path: 'db/schema.sql', text: 'CREATE TABLE users (\n  id serial PRIMARY KEY,\n  email text NOT NULL UNIQUE\n);\n-- comment\nCREATE TABLE posts (\n  id serial PRIMARY KEY,\n  user_id int REFERENCES users(id) ON DELETE CASCADE,\n  body text DEFAULT \'a,b)\'\n);\n' },
@@ -92,9 +102,9 @@ describe('every parser on realistic input', () => {
 
       it('parses a ~1 MB file quickly', () => {
         const big = { ...sample, text: sample.text.repeat(Math.ceil(1_000_000 / sample.text.length)) };
-        const t0 = Date.now();
+        const t0 = cpuMs();
         parser.parse(big);
-        expect(Date.now() - t0, `${kind}: ${big.text.length} chars`).toBeLessThan(3000);
+        expect(cpuMs() - t0, `${kind}: ${big.text.length} chars`).toBeLessThan(3000);
       });
     });
   }
@@ -111,8 +121,8 @@ describe('Code.closing on large and unbalanced input', () => {
     expect(c.closing(20)).toBe(25);
     expect(c.closing(0)).toBe(-1);
     const half = new Code('foo('.repeat(100_000), 'js'); // half-typed file: 100k unclosed calls
-    const t0 = Date.now();
+    const t0 = cpuMs();
     for (let i = 3; i < half.text.length; i += 4) expect(half.closing(i)).toBe(-1);
-    expect(Date.now() - t0).toBeLessThan(1000);
+    expect(cpuMs() - t0).toBeLessThan(1000);
   });
 });
