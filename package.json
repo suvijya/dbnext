@@ -337,6 +337,12 @@
         "title": "Find Usages of Table",
         "category": "DBNext",
         "icon": "$(references)"
+      },
+      {
+        "command": "dbnext.showHistory",
+        "title": "Show Schema History",
+        "category": "DBNext",
+        "icon": "$(history)"
       }
     ],
     "mcpServerDefinitionProviders": [
@@ -479,6 +485,10 @@
         {
           "command": "dbnext.openSource",
           "when": "false"
+        },
+        {
+          "command": "dbnext.showHistory",
+          "when": "!isWeb && isWorkspaceTrusted"
         }
       ]
     },
@@ -617,6 +627,13 @@
           "type": "boolean",
           "default": true,
           "description": "Show a CodeLens above every table or model definition found by the scan (`users · 12 columns · 3 out · 5 in | Show in DB Map | Find Usages`)."
+        },
+        "dbnext.history.maxCommits": {
+          "type": "number",
+          "default": 30,
+          "minimum": 2,
+          "maximum": 200,
+          "description": "Number of schema-changing commits shown by \"DBNext: Show Schema History\" (the timeline under the DB Map). Read from the local git history only; nothing is fetched."
         }
       }
     }

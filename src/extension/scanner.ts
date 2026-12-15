@@ -76,6 +76,12 @@ export class Scanner {
     this.cache.clear();
   }
 
+  /** Parse outcome of a file from the last scan (still valid unless the file changed since); used by the schema history. */
+  cachedOutcome(uri: vscode.Uri): { rel: string; outcome: FileParseOutcome } | undefined {
+    const entry = this.cache.get(uri.toString());
+    return entry && { rel: entry.rel, outcome: entry.outcome };
+  }
+
   invalidate(uri: vscode.Uri): void {
     const key = uri.toString();
     this.cache.delete(key);

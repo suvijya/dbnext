@@ -4,6 +4,7 @@
  */
 
 import type { SchemaDiff } from './diff';
+import type { HistoryEvent, HistoryRequest } from './historyTypes';
 import type { SchemaModel, SourceRef } from './model';
 import type { Notes } from './notes';
 import type { SavedView } from './views';
@@ -53,7 +54,9 @@ export type HostMessage =
   /** Select and centre an entity (e.g. "Show in DB Map" from the tree view). */
   | { type: 'focus'; entityId: string }
   /** Shows the schema diff view; base / head are display labels (branch name, "Working tree"). */
-  | { type: 'diff'; diff: SchemaDiff; base: string; head: string };
+  | { type: 'diff'; diff: SchemaDiff; base: string; head: string }
+  /** Schema history (time machine): availability, streamed snapshots, progress. */
+  | { type: 'history'; event: HistoryEvent };
 
 /** Webview → extension host. */
 export type WebviewMessage =
@@ -80,4 +83,6 @@ export type WebviewMessage =
   | { type: 'exportHtml' }
   | { type: 'showLog' }
   /** Opens generated SQL (join path query) in a new untitled `sql` editor. */
-  | { type: 'openSql'; sql: string };
+  | { type: 'openSql'; sql: string }
+  /** Schema history: probe availability, load the history, cancel loading. */
+  | { type: 'history'; request: HistoryRequest };

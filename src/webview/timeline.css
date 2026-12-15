@@ -1,0 +1,657 @@
+/* Schema Time Machine: timeline strip, "Viewing …" banner, commit tooltip and the change
+   highlighting drawn on top of the diagram. Theme colours only: chart colours for fills, git
+   decoration colours (tuned for text contrast by every theme) for text. */
+
+:root {
+  --tm-height: 112px;
+  --hist-add: var(--vscode-charts-green, #3fb950);
+  --hist-chg: var(--vscode-charts-orange, #d29922);
+  --hist-del: var(--vscode-charts-red, #f85149);
+  --hist-add-text: var(--vscode-gitDecoration-addedResourceForeground, var(--hist-add));
+  --hist-chg-text: var(--vscode-gitDecoration-modifiedResourceForeground, var(--hist-chg));
+  --hist-del-text: var(--vscode-gitDecoration-deletedResourceForeground, var(--hist-del));
+  --tm-surface: var(--vscode-editorWidget-background, var(--vscode-editor-background));
+  --tm-border: var(--vscode-editorWidget-border, var(--vscode-panel-border, rgba(128, 128, 128, 0.35)));
+  --tm-accent: var(--vscode-focusBorder, #007fd4);
+}
+
+/* ── Toolbar button ── */
+
+.tm-toolbar-btn.is-active {
+  background: var(--vscode-toolbar-activeBackground, color-mix(in srgb, var(--tm-accent) 22%, transparent));
+  border-color: color-mix(in srgb, var(--tm-accent) 55%, transparent);
+}
+
+/* ── Stage: the diagram makes room for the strip ── */
+
+.stage.tm-open > .diagram-host {
+  bottom: var(--tm-height);
+}
+
+.tm-strip {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: var(--tm-height);
+  display: flex;
+  flex-direction: column;
+  border-top: 1px solid var(--tm-border);
+  background: color-mix(in srgb, var(--tm-surface) 94%, var(--vscode-foreground) 6%);
+  z-index: 5;
+  animation: tm-strip-in 220ms cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+
+@keyframes tm-strip-in {
+  from { transform: translateY(16px); opacity: 0; }
+  to { transform: none; opacity: 1; }
+}
+
+.tm-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 5px 10px 0;
+  min-height: 32px;
+}
+
+.tm-controls,
+.tm-actions {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  flex: none;
+}
+
+.tm-actions {
+  margin-left: auto;
+  gap: 6px;
+}
+
+.tm-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  height: 24px;
+  min-width: 24px;
+  padding: 0 4px;
+  border: 1px solid transparent;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--vscode-foreground);
+  font: inherit;
+  cursor: pointer;
+}
+
+.tm-btn.tm-text {
+  padding: 0 8px;
+}
+
+.tm-btn:hover:not(:disabled) {
+  background: var(--vscode-toolbar-hoverBackground, var(--vscode-list-hoverBackground));
+}
+
+.tm-btn:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+.tm-btn:focus-visible,
+.tm-back:focus-visible,
+.tm-mark:focus-visible {
+  outline: 1px solid var(--tm-accent);
+  outline-offset: 1px;
+}
+
+.tm-play {
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
+  background: var(--vscode-button-background, var(--tm-accent));
+  color: var(--vscode-button-foreground, #fff);
+  margin-right: 4px;
+}
+
+.tm-play:hover:not(:disabled) {
+  background: var(--vscode-button-hoverBackground, var(--tm-accent));
+}
+
+.tm-heading {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+}
+
+.tm-title {
+  font-weight: 600;
+}
+
+.tm-sub {
+  color: var(--vscode-descriptionForeground);
+  font-size: 12px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.tm-legend {
+  display: flex;
+  gap: 10px;
+  flex: none;
+  font-size: 11px;
+  color: var(--vscode-descriptionForeground);
+}
+
+.tm-key::before {
+  content: '';
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  margin-right: 4px;
+  border-radius: 50%;
+  vertical-align: 0;
+}
+
+.tm-key.added::before { background: var(--hist-add); }
+.tm-key.changed::before { background: var(--hist-chg); }
+.tm-key.removed::before { background: var(--hist-del); }
+
+.tm-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--vscode-descriptionForeground);
+}
+
+.tm-status:empty {
+  display: none;
+}
+
+/* ── Track ── */
+
+.tm-scroller {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: thin;
+}
+
+.tm-track {
+  display: flex;
+  justify-content: center;
+  align-items: stretch;
+  min-width: 100%;
+  width: max-content;
+  height: 100%;
+  padding: 0 18px;
+  box-sizing: border-box;
+}
+
+.tm-empty {
+  align-self: center;
+  margin-right: 24px;
+  color: var(--vscode-descriptionForeground);
+  font-size: 12px;
+}
+
+.tm-empty.is-loading {
+  animation: tm-pulse 1.4s ease-in-out infinite;
+}
+
+@keyframes tm-pulse {
+  50% { opacity: 0.45; }
+}
+
+.tm-mark {
+  position: relative;
+  flex: 1 1 0;
+  min-width: 58px;
+  max-width: 132px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  padding: 0 2px 4px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--vscode-foreground);
+  font: inherit;
+  cursor: pointer;
+}
+
+.tm-mark:hover {
+  background: color-mix(in srgb, var(--vscode-list-hoverBackground, rgba(128, 128, 128, 0.2)) 70%, transparent);
+}
+
+.tm-mark.tm-enter {
+  animation: tm-mark-in 360ms cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+
+@keyframes tm-mark-in {
+  from { opacity: 0; transform: translateX(-10px); }
+  to { opacity: 1; transform: none; }
+}
+
+.tm-counts {
+  display: flex;
+  gap: 4px;
+  height: 15px;
+  font-size: 11px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  line-height: 15px;
+}
+
+.tm-n.added { color: var(--hist-add-text); }
+.tm-n.changed { color: var(--hist-chg-text); }
+.tm-n.removed { color: var(--hist-del-text); }
+
+/* The rail runs through the dots: each marker draws the half to its left and the half to its right. */
+.tm-dot-row {
+  position: relative;
+  align-self: stretch;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  height: 28px;
+}
+
+.tm-dot-row::before,
+.tm-dot-row::after {
+  content: '';
+  position: absolute;
+  top: 50%;
+  height: 2px;
+  margin-top: -1px;
+  background: color-mix(in srgb, var(--vscode-descriptionForeground) 38%, transparent);
+}
+
+.tm-dot-row::before { left: 0; right: 50%; }
+.tm-dot-row::after { left: 50%; right: 0; }
+.tm-mark:first-of-type .tm-dot-row::before { display: none; }
+.tm-mark.tm-now .tm-dot-row::after { display: none; }
+
+.tm-mark.tm-past .tm-dot-row::before,
+.tm-mark.tm-past .tm-dot-row::after,
+.tm-mark.tm-current .tm-dot-row::before {
+  background: color-mix(in srgb, var(--tm-accent) 75%, transparent);
+}
+
+.tm-dot {
+  --tm-size: 10px;
+  position: relative;
+  z-index: 1;
+  width: var(--tm-size);
+  height: var(--tm-size);
+  border-radius: 50%;
+  background: conic-gradient(
+    var(--hist-add) 0 var(--tm-a, 0%),
+    var(--hist-chg) var(--tm-a, 0%) var(--tm-c, 0%),
+    var(--hist-del) var(--tm-c, 0%) 100%
+  );
+  box-shadow: 0 0 0 2px var(--tm-surface);
+  transition: transform 160ms ease, box-shadow 160ms ease;
+}
+
+.tm-mark:hover .tm-dot {
+  transform: scale(1.18);
+}
+
+.tm-mark.tm-current .tm-dot {
+  box-shadow: 0 0 0 2px var(--tm-surface), 0 0 0 4px var(--tm-accent), 0 0 12px 3px color-mix(in srgb, var(--tm-accent) 45%, transparent);
+}
+
+.tm-mark.tm-now .tm-dot {
+  --tm-size: 14px !important;
+  background: var(--tm-surface);
+  border: 2px solid var(--vscode-foreground);
+  box-sizing: border-box;
+}
+
+.tm-mark.tm-now.tone-added .tm-dot,
+.tm-mark.tm-now.tone-changed .tm-dot,
+.tm-mark.tm-now.tone-removed .tm-dot,
+.tm-mark.tm-now.tone-mixed .tm-dot {
+  border-style: dashed;
+}
+
+.tm-date {
+  height: 15px;
+  font-size: 11px;
+  line-height: 15px;
+  color: var(--vscode-descriptionForeground);
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.tm-mark.tm-current .tm-date,
+.tm-mark.tm-now .tm-date {
+  color: var(--vscode-foreground);
+  font-weight: 600;
+}
+
+/* ── Banner ── */
+
+.tm-banner {
+  position: absolute;
+  top: 12px;
+  left: 50%;
+  transform: translateX(-50%);
+  max-width: calc(100% - 24px);
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 6px 6px 12px;
+  border: 1px solid color-mix(in srgb, var(--tm-accent) 55%, var(--tm-border));
+  border-radius: 20px;
+  background: var(--tm-surface);
+  box-shadow: 0 4px 18px rgba(0, 0, 0, 0.28);
+  font-size: 12px;
+  white-space: nowrap;
+  z-index: 8;
+  animation: tm-banner-in 240ms cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+
+@keyframes tm-banner-in {
+  from { opacity: 0; transform: translate(-50%, -8px); }
+  to { opacity: 1; transform: translateX(-50%); }
+}
+
+.tm-banner-icon {
+  display: inline-flex;
+  color: var(--tm-accent);
+}
+
+.tm-banner-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.tm-hash {
+  font-family: var(--vscode-editor-font-family, monospace);
+  font-size: 12px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--vscode-foreground) 10%, transparent);
+}
+
+.tm-sep {
+  color: var(--vscode-descriptionForeground);
+}
+
+.tm-banner-msg {
+  font-weight: 600;
+}
+
+.tm-banner-chips,
+.tm-tip-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.tm-banner-chips {
+  flex-wrap: nowrap;
+}
+
+.tm-chip {
+  padding: 1px 7px;
+  border-radius: 10px;
+  font-size: 11px;
+  font-weight: 600;
+  border: 1px solid color-mix(in srgb, currentColor 45%, transparent);
+  color: var(--vscode-descriptionForeground);
+}
+
+.tm-chip.added { color: var(--hist-add-text); background: color-mix(in srgb, var(--hist-add) 12%, transparent); }
+.tm-chip.changed { color: var(--hist-chg-text); background: color-mix(in srgb, var(--hist-chg) 12%, transparent); }
+.tm-chip.removed { color: var(--hist-del-text); background: color-mix(in srgb, var(--hist-del) 12%, transparent); }
+
+.tm-readonly {
+  color: var(--vscode-descriptionForeground);
+  font-size: 11px;
+}
+
+.tm-back {
+  padding: 4px 12px;
+  border: 1px solid var(--vscode-button-border, transparent);
+  border-radius: 14px;
+  background: var(--vscode-button-background, var(--tm-accent));
+  color: var(--vscode-button-foreground, #fff);
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.tm-back:hover {
+  background: var(--vscode-button-hoverBackground, var(--tm-accent));
+}
+
+/* ── Tooltip ── */
+
+.tm-tip {
+  position: fixed;
+  z-index: 60;
+  max-width: 360px;
+  padding: 8px 10px;
+  border: 1px solid var(--vscode-editorHoverWidget-border, var(--tm-border));
+  border-radius: 6px;
+  background: var(--vscode-editorHoverWidget-background, var(--tm-surface));
+  color: var(--vscode-editorHoverWidget-foreground, var(--vscode-foreground));
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.3);
+  font-size: 12px;
+  pointer-events: none;
+}
+
+.tm-tip-meta {
+  color: var(--vscode-descriptionForeground);
+  margin-bottom: 4px;
+}
+
+.tm-tip-meta code {
+  font-family: var(--vscode-editor-font-family, monospace);
+  color: var(--vscode-textLink-foreground, var(--vscode-foreground));
+}
+
+.tm-tip-msg {
+  font-weight: 600;
+  margin-bottom: 6px;
+  overflow-wrap: anywhere;
+}
+
+.tm-tip-date {
+  margin-top: 6px;
+  font-size: 11px;
+  color: var(--vscode-descriptionForeground);
+}
+
+/* ── Change highlighting on the diagram ── */
+
+.hist-view .node.hist-added .card-bg {
+  stroke: var(--hist-add);
+  stroke-width: 2;
+  fill: color-mix(in srgb, var(--hist-add) 7%, var(--dbn-card-bg));
+  filter: drop-shadow(0 0 7px color-mix(in srgb, var(--hist-add) 45%, transparent));
+}
+
+.hist-view .node.hist-changed .card-bg {
+  stroke: var(--hist-chg);
+  stroke-width: 2;
+  filter: drop-shadow(0 0 6px color-mix(in srgb, var(--hist-chg) 35%, transparent));
+}
+
+.hist-view .node.hist-removed .card-bg {
+  stroke: var(--hist-del);
+  stroke-width: 1.6;
+  stroke-dasharray: 6 4;
+  fill: color-mix(in srgb, var(--hist-del) 8%, transparent);
+  filter: none;
+}
+
+.hist-view .node.hist-removed .card-header,
+.hist-view .node.hist-removed .row,
+.hist-view .node.hist-removed .card-sep,
+.hist-view .node.hist-removed .card-accent {
+  opacity: 0.5;
+}
+
+.hist-view .node.hist-removed .card-title,
+.hist-view .node.hist-removed .row-name,
+.hist-view .row.hist-col-removed .row-name,
+.hist-view .row.hist-col-removed .row-type {
+  text-decoration: line-through;
+}
+
+.hist-view.hist-has-changes .node.hist-same {
+  opacity: 0.72;
+}
+
+.hist-view.hist-has-changes .node.hist-same:hover,
+.hist-view.hist-has-changes .node.hist-same.selected {
+  opacity: 1;
+}
+
+.hist-view .row.hist-col-added .row-bg { fill: color-mix(in srgb, var(--hist-add) 17%, transparent); }
+.hist-view .row.hist-col-changed .row-bg { fill: color-mix(in srgb, var(--hist-chg) 17%, transparent); }
+.hist-view .row.hist-col-removed .row-bg { fill: color-mix(in srgb, var(--hist-del) 14%, transparent); }
+.hist-view .row.hist-col-removed .row-name,
+.hist-view .row.hist-col-removed .row-type,
+.hist-view .row.hist-col-removed .row-key { opacity: 0.6; }
+
+.hist-col-bar { stroke: none; }
+.hist-col-added .hist-col-bar { fill: var(--hist-add); }
+.hist-col-changed .hist-col-bar { fill: var(--hist-chg); }
+.hist-col-removed .hist-col-bar { fill: var(--hist-del); }
+
+.hist-badge rect { stroke: var(--vscode-editor-background, #1e1e1e); stroke-width: 1.5; }
+.hist-badge text {
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  font-variant-numeric: tabular-nums;
+  fill: #fff;
+}
+.hist-badge.added rect { fill: var(--hist-add); }
+.hist-badge.changed rect { fill: var(--hist-chg); }
+.hist-badge.removed rect { fill: var(--hist-del); }
+.hist-badge.added text,
+.hist-badge.changed text { fill: #111; }
+
+.hist-view .edge.hist-added .edge-line {
+  stroke: var(--hist-add);
+  stroke-width: 2.2;
+  opacity: 1;
+  stroke-dasharray: 1;
+  animation: tm-draw 700ms ease-out both;
+}
+
+.hist-view .edge.hist-added .edge-marker,
+.hist-view .edge.hist-added .edge-circle {
+  stroke: var(--hist-add);
+  opacity: 1;
+}
+
+.hist-view .edge.hist-removed .edge-line {
+  stroke: var(--hist-del);
+  stroke-dasharray: 5 4;
+  opacity: 0.75;
+}
+
+.hist-view .edge.hist-removed .edge-marker,
+.hist-view .edge.hist-removed .edge-circle {
+  stroke: var(--hist-del);
+  opacity: 0.75;
+}
+
+.hist-view .edge.hist-changed .edge-line {
+  stroke: var(--hist-chg);
+  stroke-width: 2;
+  opacity: 1;
+}
+
+/* Transitions: new tables fade in with a glow, removed ones fade into ghosts. Only opacity and
+   stroke are animated: the node groups are positioned with a transform attribute. */
+.hist-view .node.hist-added {
+  animation: tm-node-in 480ms ease-out both;
+}
+
+.hist-view .node.hist-added .card-bg {
+  animation: tm-glow 1000ms ease-out;
+}
+
+.hist-view .node.hist-changed .card-bg {
+  animation: tm-glow-chg 900ms ease-out;
+}
+
+.hist-view .node.hist-removed {
+  animation: tm-ghost 520ms ease-out both;
+}
+
+.hist-view .hist-badge {
+  animation: tm-node-in 360ms 120ms ease-out both;
+}
+
+@keyframes tm-node-in {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+@keyframes tm-ghost {
+  from { opacity: 1; }
+  to { opacity: 0.9; }
+}
+
+@keyframes tm-glow {
+  from { stroke-width: 7; stroke-opacity: 0.25; }
+  to { stroke-width: 2; stroke-opacity: 1; }
+}
+
+@keyframes tm-glow-chg {
+  from { stroke-width: 6; stroke-opacity: 0.3; }
+  to { stroke-width: 2; stroke-opacity: 1; }
+}
+
+@keyframes tm-draw {
+  from { stroke-dashoffset: 1; }
+  to { stroke-dashoffset: 0; }
+}
+
+/* Read-only while viewing history: notes cannot be edited. */
+.dbn-history-view .side-note {
+  pointer-events: none;
+  opacity: 0.55;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .tm-strip,
+  .tm-banner,
+  .tm-mark.tm-enter,
+  .tm-empty.is-loading,
+  .hist-view .node,
+  .hist-view .card-bg,
+  .hist-view .hist-badge,
+  .hist-view .edge-line {
+    animation: none !important;
+  }
+}
+
+@media (max-width: 720px) {
+  .tm-legend,
+  .tm-readonly,
+  .tm-banner-chips {
+    display: none;
+  }
+}
+
+@media (forced-colors: active) {
+  .tm-dot { forced-color-adjust: none; border: 1px solid CanvasText; }
+  .tm-mark.tm-current .tm-dot { outline: 2px solid Highlight; }
+}

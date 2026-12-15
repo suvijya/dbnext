@@ -11,22 +11,35 @@ interface GitRef {
   readonly name?: string;
   readonly commit?: string;
 }
-interface GitChange {
+export interface GitChange {
   readonly uri: vscode.Uri;
   readonly originalUri: vscode.Uri;
+  /** `Status` enum of the git extension: 1 = INDEX_ADDED, 3 = INDEX_RENAMED, 7 = UNTRACKED, 9 = INTENT_TO_ADD. */
+  readonly status?: number;
 }
-interface GitCommit {
+export interface GitCommit {
   readonly hash: string;
   readonly message: string;
+  readonly parents?: string[];
+  readonly authorName?: string;
+  readonly authorDate?: Date;
 }
-interface GitRepository {
+export interface GitRepository {
   readonly rootUri: vscode.Uri;
+  readonly state?: {
+    readonly HEAD?: { readonly name?: string; readonly commit?: string };
+    readonly workingTreeChanges?: readonly GitChange[];
+    readonly untrackedChanges?: readonly GitChange[];
+  };
   getRefs(query?: { count?: number }): Promise<GitRef[]>;
   buffer(ref: string, path: string): Promise<Uint8Array>;
   diffWith(ref: string): Promise<GitChange[]>;
-  log(options?: { maxEntries?: number }): Promise<GitCommit[]>;
+  /** Files changed between two commits (`git diff ref1...ref2 --name-status`). */
+  diffBetween?(ref1: string, ref2: string): Promise<GitChange[]>;
+  getCommit?(ref: string): Promise<GitCommit>;
+  log(options?: { maxEntries?: number; path?: string }): Promise<GitCommit[]>;
 }
-interface GitApi {
+export interface GitApi {
   readonly repositories: GitRepository[];
 }
 
@@ -41,7 +54,7 @@ export async function getGit(): Promise<GitApi> {
   return exports.getAPI(1);
 }
 
-async function pickRepository(git: GitApi): Promise<GitRepository | undefined> {
+export async function pickRepository(git: GitApi): Promise<GitRepository | undefined> {
   const repos = git.repositories;
   if (!repos.length) throw new Error('this workspace is not a git repository.');
   if (repos.length === 1) return repos[0];
@@ -83,7 +96,7 @@ export async function pickComparison(): Promise<{ repo: GitRepository; base: str
   return { repo, base, head };
 }
 
-function relativeToRepo(repo: GitRepository, uri: vscode.Uri): string | undefined {
+export function relativeToRepo(repo: GitRepository, uri: vscode.Uri): string | undefined {
   const root = repo.rootUri.path.replace(/\/+$/, '');
   const path = uri.path;
   if (path.length <= root.length + 1 || path.slice(0, root.length).toLowerCase() !== root.toLowerCase() || path[root.length] !== '/') return undefined;

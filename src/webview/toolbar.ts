@@ -206,9 +206,9 @@ export class Toolbar {
 
   // ── Public updates ───────────────────────────────────────────────────────────────────────────
 
-  /** Adds a control (e.g. a mode toggle) just before the rescan / panel buttons. */
-  addControl(node: HTMLElement): void {
-    this.el.insertBefore(node, this.el.querySelector('.tb-end'));
+  /** Adds a control owned by another component (e.g. the schema history toggle) before the rescan / panel buttons. */
+  addControl(control: HTMLElement): void {
+    this.el.insertBefore(control, this.el.querySelector('.tb-end'));
   }
 
   setZoom(scale: number): void {
