@@ -6,17 +6,14 @@
  */
 
 import type { SchemaModel } from '../model';
-import { pascalCase } from '../naming';
-import { analyzeSchema, headerLines, identifier, oneLine, Scope, sq, type CodegenOptions, type GenEnum } from './common';
+import { analyzeSchema, headerLines, oneLine, Scope, sq, type CodegenOptions, type GenEnum } from './common';
 import { JS_RESERVED } from './drizzle';
 import { propertyKey, shapes, type ShapeField } from './typescript';
 
 export function generateZod(model: SchemaModel, options: CodegenOptions = {}): string {
   const s = analyzeSchema(model, options);
   const typeScope = new Scope(new Set([...JS_RESERVED, 'z']), (n) => `${n}Row`);
-  const enumNames = new Map<GenEnum, string>();
-  for (const en of s.enums) enumNames.set(en, typeScope.take(identifier(pascalCase(en.name) || 'Enum', 'E')));
-  const { shapes: list, todos } = shapes(s, typeScope);
+  const { shapes: list, todos, enumNames } = shapes(s, typeScope);
 
   const out: string[] = [];
   for (const line of headerLines(s, 'Zod schemas')) out.push(`// ${line}`);
@@ -33,7 +30,9 @@ export function generateZod(model: SchemaModel, options: CodegenOptions = {}): s
     out.push(`export const ${sh.name}Schema = z.object({`);
     for (const f of sh.fields) {
       const expr = zodType(f, enumNames) + (f.nullable ? '.nullable()' : '');
-      out.push(`  ${propertyKey(f.name)}: ${expr},${f.todos.length ? ` // TODO: ${f.todos.map(oneLine).join('; ')}` : ''}`);
+      // In an object literal `__proto__: …` (quoted or not) sets the prototype: a computed key defines the property.
+      const key = f.name === '__proto__' ? `[${sq(f.name)}]` : propertyKey(f.name);
+      out.push(`  ${key}: ${expr},${f.todos.length ? ` // TODO: ${f.todos.map(oneLine).join('; ')}` : ''}`);
     }
     out.push('});', `export type ${sh.name} = z.infer<typeof ${sh.name}Schema>;`);
   }

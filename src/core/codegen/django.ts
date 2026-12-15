@@ -17,12 +17,17 @@ import {
   dq,
   headerLines,
   identifier,
-  modelBaseName,
+  modelNameRequests,
   oneLine,
+  prismaEnumName,
+  pyDocstring,
+  pyLiteral,
   relationStem,
   Scope,
   skippedTodos,
+  takeNames,
   type CodegenOptions,
+  type NameRequest,
   type GenColumn,
   type GenEnum,
   type GenForeignKey,
@@ -33,7 +38,7 @@ import {
 import { PYTHON_RESERVED } from './sqlalchemy';
 
 /** Django rejects field names that clash with these model attributes. */
-const DJANGO_RESERVED = new Set(['pk', 'objects', 'save', 'delete', 'clean', 'Meta', 'DoesNotExist', 'MultipleObjectsReturned', 'models', 'Now', 'RandomUUID', 'ArrayField']);
+const DJANGO_RESERVED = new Set(['pk', 'objects', 'save', 'delete', 'clean', 'Meta', 'DoesNotExist', 'MultipleObjectsReturned', 'models', 'Now', 'RandomUUID', 'ArrayField', 'uuid4']);
 
 const ON_DELETE: Readonly<Record<ReferentialAction, string>> = {
   CASCADE: 'models.CASCADE',
@@ -63,10 +68,21 @@ export function generateDjango(model: SchemaModel, options: CodegenOptions = {})
   const pg = s.dialect === 'postgresql';
   let usesArrayField = false;
 
+  // Model and TextChoices class names share the module: names the source declares come first.
+  // A join table that is not in the source and follows Django's own layout is created by Django itself.
+  const autoJoin = (t: GenTable) => t.synthetic && !!t.joinOf?.guessed;
+  const requests: NameRequest<GenEnum | GenTable>[] = [];
+  for (const en of s.enums) {
+    const declared = prismaEnumName(en, model);
+    requests.push({ key: en, base: identifier(declared ?? modelName(en.name), 'E'), declared: !!declared });
+  }
+  requests.push(...modelNameRequests(s.tables.filter((t) => !autoJoin(t))));
+  const names = takeNames(scope, requests);
+
   const choiceNames = new Map<GenEnum, string>();
   const members = new Map<GenEnum, Map<string, string>>();
   for (const en of s.enums) {
-    choiceNames.set(en, scope.take(identifier(modelName(en.name), 'E')));
+    choiceNames.set(en, names.get(en)!);
     const used = new Scope(PYTHON_RESERVED, (n) => `${n}_`);
     members.set(en, new Map(en.values.map((v) => [v, used.take(identifier(snakeCase(v).toUpperCase() || 'VALUE', 'V'))])));
   }
@@ -81,9 +97,8 @@ export function generateDjango(model: SchemaModel, options: CodegenOptions = {})
       fields: new Map(),
       fkFields: new Map(),
     };
-    // A join table that is not in the source and follows Django's own layout is created by Django itself.
-    if (t.synthetic && t.joinOf?.guessed) info.autoJoin = t.joinOf;
-    else info.name = scope.take(modelBaseName(t));
+    if (autoJoin(t)) info.autoJoin = t.joinOf;
+    else info.name = names.get(t)!;
     infos.set(t, info);
   }
 
@@ -154,7 +169,7 @@ export function generateDjango(model: SchemaModel, options: CodegenOptions = {})
     }
     for (const todo of classTodos) lines.push(`# TODO: ${oneLine(todo)}`);
     lines.push(`class ${info.name}(models.Model):`);
-    if (t.entity.comment && !t.synthetic) lines.push(`    """${t.entity.comment.replace(/\\/g, '\\\\').replace(/"""/g, '\\"\\"\\"')}"""`, '');
+    if (t.entity.comment && !t.synthetic) lines.push(`    ${pyDocstring(t.entity.comment)}`, '');
     if (pkFields.length > 1) lines.push(`    pk = models.CompositePrimaryKey(${pkFields.map(dq).join(', ')})`);
     const done = new Set<GenForeignKey>();
     for (const c of t.columns) {
@@ -200,8 +215,10 @@ export function generateDjango(model: SchemaModel, options: CodegenOptions = {})
       lines.push('        indexes = [');
       for (const ix of t.indexes) {
         const name = ix.name ?? `${t.name}_${ix.columns.join('_')}_idx`;
-        const short = name.length > 30 ? `  # TODO: Django limits index names to 30 characters, the database name is "${name}"` : '';
-        lines.push(`            models.Index(fields=[${ix.columns.map((c) => dq(info.fields.get(c)!)).join(', ')}], name=${dq(name.slice(0, 30))}),${short}`);
+        // Django index names: at most 30 characters, not starting with `_` or a digit (models.E033 / E034).
+        const djangoName = (/^[_\d]/.test(name) ? `ix${name}` : name).slice(0, 30);
+        const short = djangoName !== name ? `  # TODO: Django index names are limited (30 characters, no leading "_" or digit), the database name is "${name}"` : '';
+        lines.push(`            models.Index(fields=[${ix.columns.map((c) => dq(info.fields.get(c)!)).join(', ')}], name=${dq(djangoName)}),${short}`);
       }
       lines.push('        ]');
     }
@@ -217,6 +234,7 @@ export function generateDjango(model: SchemaModel, options: CodegenOptions = {})
   for (const line of headerLines(s, 'Django models (Django 5.2+)')) out.push(`# ${line}`);
   for (const todo of todos) out.push(`# TODO: ${oneLine(todo)}`);
   out.push('');
+  if (ctx.imports.has('uuid4')) out.push('from uuid import uuid4', '');
   if (usesArrayField) out.push('from django.contrib.postgres.fields import ArrayField');
   if (ctx.imports.has('RandomUUID')) out.push('from django.contrib.postgres.functions import RandomUUID');
   out.push('from django.db import models');
@@ -368,8 +386,13 @@ function dbDefault(c: GenColumn, ctx: FieldContext, dialect: string, notes: stri
         ctx.imports.add('RandomUUID');
         return 'db_default=RandomUUID()';
       }
-      notes.push(d.expression ? `database default ${d.expression} not generated` : 'the source generates a uuid in application code: add default=uuid.uuid4');
-      return undefined;
+      if (d.expression) {
+        notes.push(`database default ${d.expression} not generated`);
+        return undefined;
+      }
+      // Generated in Python, as the source does (CharField / TextField store its string form).
+      ctx.imports.add('uuid4');
+      return 'default=uuid4';
     case 'string': {
       const member = c.enum ? ctx.members.get(c.enum)?.get(d.value) : undefined;
       return member ? `db_default=${ctx.choices.get(c.enum!)}.${member}` : `db_default=${dq(d.value)}`;
@@ -378,7 +401,12 @@ function dbDefault(c: GenColumn, ctx: FieldContext, dialect: string, notes: stri
       return `db_default=${d.text}`;
     case 'boolean':
       return `db_default=${d.value ? 'True' : 'False'}`;
+    case 'json':
+      return `db_default=${pyLiteral(JSON.parse(d.text))}`;
+    case 'emptyArray':
+      return 'db_default=[]';
     case 'null':
+    case 'unsupported':
       return undefined;
     case 'expression':
       notes.push(`database default ${d.sql} not generated: use db_default with a Django expression`);

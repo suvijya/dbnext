@@ -13,16 +13,21 @@ import { camelCase, pascalCase, pluralize } from '../naming';
 import {
   analyzeSchema,
   align,
+  declaredModelName,
   dq,
+  enumBaseName,
   headerLines,
   identifier,
   modelBaseName,
   oneLine,
   prismaManaged,
+  prismaModelName,
   relationStem,
   Scope,
   skippedTodos,
+  takeNames,
   type CodegenOptions,
+  type NameRequest,
   type GenColumn,
   type GenDefault,
   type GenEnum,
@@ -72,12 +77,20 @@ export function generatePrisma(model: SchemaModel, options: CodegenOptions = {})
   const out: string[] = [];
   const todos = [...s.todos, ...skippedTodos(s, 'Prisma')];
 
-  // Names: enums and models share one namespace.
-  const enumNames = new Map<GenEnum, string>();
-  for (const en of s.enums) enumNames.set(en, scope.take(identifier(pascalCase(en.name) || en.name, 'E')));
+  // Names: enums and models share one namespace. The names of a Prisma source are kept verbatim and
+  // reserved first, so a model derived from a table name never takes one (Prisma Client accessors
+  // such as `prisma.userRoleLog` must keep pointing at the same table).
+  const requests: NameRequest<GenEnum | GenTable>[] = [];
+  for (const en of s.enums) requests.push({ key: en, ...enumBaseName(en, model) });
+  for (const t of s.tables) {
+    const own = prismaModelName(t);
+    requests.push(own ? { key: t, base: own, declared: true } : { key: t, base: modelBaseName(t), declared: !!declaredModelName(t) });
+  }
+  const names = takeNames(scope, requests);
+  const enumNames = new Map<GenEnum, string>(s.enums.map((en) => [en, names.get(en)!]));
   const infos = new Map<GenTable, ModelInfo>();
   for (const t of s.tables) {
-    infos.set(t, { table: t, name: scope.take(modelBaseName(t)), fields: new Map(), scope: new Scope(), ignored: false, lines: [], extra: [] });
+    infos.set(t, { table: t, name: names.get(t)!, fields: new Map(), scope: new Scope(), ignored: false, lines: [], extra: [] });
   }
 
   // Implicit many-to-many relations: pure join tables in Prisma's own `_Name(A, B)` shape.
@@ -283,7 +296,7 @@ function columnLine(c: GenColumn, info: ModelInfo, provider: Provider, enumNames
   } else if (c.column.nullable && !id) type += '?';
   const attrs: string[] = [];
   if (id) attrs.push('@id');
-  const def = defaultAttr(c, t.type, c.enum ? enumIdentifiers(c.enum) : undefined);
+  const def = defaultAttr(c, t.type, c.type.array && t.list, c.enum ? enumIdentifiers(c.enum) : undefined);
   if (def) attrs.push(def);
   if (c.column.unique && !id) attrs.push('@unique');
   if (
@@ -301,16 +314,26 @@ function columnLine(c: GenColumn, info: ModelInfo, provider: Provider, enumNames
   return rows;
 }
 
-function defaultAttr(c: GenColumn, prismaType: string, enumIdents: Map<string, string> | undefined): string | undefined {
+function defaultAttr(c: GenColumn, prismaType: string, list: boolean, enumIdents: Map<string, string> | undefined): string | undefined {
   const integer = c.type.kind === 'smallint' || c.type.kind === 'integer' || c.type.kind === 'bigint';
   if (c.autoIncrement && integer && !c.type.array) return '@default(autoincrement())';
   const d: GenDefault | undefined = c.default;
-  if (!d || c.type.array) return d && c.type.array && d.kind === 'expression' ? `@default(dbgenerated(${dq(d.sql)}))` : undefined;
+  if (!d || c.type.array) {
+    if (d?.kind === 'expression') return `@default(dbgenerated(${dq(d.sql)}))`;
+    // Lists (PostgreSQL) take a list default; elsewhere the array is a Json column holding `[]`.
+    if (d?.kind === 'emptyArray') return list ? '@default([])' : `@default(${dq('[]')})`;
+    return undefined;
+  }
   switch (d.kind) {
     case 'now':
       return prismaType === 'DateTime' ? '@default(now())' : `@default(dbgenerated(${dq('now()')}))`;
     case 'uuid':
       return d.expression ? `@default(dbgenerated(${dq(d.expression)}))` : prismaType === 'String' ? '@default(uuid())' : undefined;
+    case 'json':
+      return prismaType === 'Json' ? `@default(${dq(d.text)})` : `@default(dbgenerated(${dq(`'${d.text.replace(/'/g, "''")}'`)}))`;
+    case 'emptyArray':
+    case 'unsupported':
+      return undefined;
     case 'string':
       if (enumIdents) {
         const ident = enumIdents.get(d.value);
@@ -402,7 +425,8 @@ function scalar(c: GenColumn, p: Provider, enumNames: Map<GenEnum, string>): Pri
     case 'uuid':
       return r('String', pg ? 'Uuid' : my ? 'Char(36)' : ms ? 'UniqueIdentifier' : undefined);
     case 'json':
-      return r('Json', pg && /^json$/i.test(t.raw.trim()) ? 'Json' : undefined);
+      // Prisma's Json is jsonb on PostgreSQL: only a column of the textual json type needs @db.Json.
+      return r('Json', pg && c.plainJson ? 'Json' : undefined);
     case 'binary':
       return r('Bytes');
     case 'enum':

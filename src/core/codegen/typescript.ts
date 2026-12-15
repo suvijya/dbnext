@@ -9,13 +9,16 @@ import { logicalType, type LogicalType } from '../logicalType';
 import { pascalCase } from '../naming';
 import {
   analyzeSchema,
+  enumBaseName,
   headerLines,
   identifier,
-  modelBaseName,
+  modelNameRequests,
   oneLine,
   Scope,
   sq,
+  takeNames,
   type CodegenOptions,
+  type GenDefault,
   type GenEnum,
   type GenSchema,
   type GenTable,
@@ -29,6 +32,8 @@ export interface ShapeField {
   nullable: boolean;
   enum?: GenEnum;
   comment?: string;
+  /** Default of a table column. */
+  default?: GenDefault;
   todos: string[];
 }
 
@@ -45,14 +50,23 @@ export interface Shape {
 
 /**
  * Row shapes of the generated tables (synthetic join tables excluded) plus views and collections
- * whose columns are known. `nameOf` turns a base name into the target's unique type name.
+ * whose columns are known, and the enum type names. Names are unique in `scope`; the names the
+ * source declares (ORM models, Prisma enums) are allocated before names derived from table names.
  */
-export function shapes(s: GenSchema, scope: Scope): { shapes: Shape[]; todos: string[] } {
+export function shapes(s: GenSchema, scope: Scope): { shapes: Shape[]; todos: string[]; enumNames: Map<GenEnum, string> } {
   const out: Shape[] = [];
   const todos: string[] = [];
   const enumById = new Map(s.enums.map((e) => [e.def.id, e]));
+  const tables = s.tables.filter((t) => !t.synthetic);
+  const others = [...s.views, ...s.collections].filter((e) => e.columns.length);
+  const otherName = (e: Entity) => e.modelNames.find((m) => /^[A-Z]\w*$/.test(m));
+  const names = takeNames<GenEnum | GenTable | Entity>(scope, [
+    ...s.enums.map((en) => ({ key: en, ...enumBaseName(en, s.model) })),
+    ...modelNameRequests(tables),
+    ...others.map((e) => ({ key: e, base: otherName(e) ?? identifier(pascalCase(e.name) || 'Row', 'T'), declared: !!otherName(e) })),
+  ]);
   const tableShape = (t: GenTable): Shape => ({
-    name: scope.take(modelBaseName(t)),
+    name: names.get(t)!,
     dbName: t.schema ? `${t.schema}.${t.name}` : t.name,
     kind: 'table',
     ...(t.entity.comment ? { comment: t.entity.comment } : {}),
@@ -62,20 +76,20 @@ export function shapes(s: GenSchema, scope: Scope): { shapes: Shape[]; todos: st
       nullable: c.column.nullable && !c.column.primaryKey,
       ...(c.enum ? { enum: c.enum } : {}),
       ...(c.column.comment ? { comment: c.column.comment } : {}),
+      ...(c.default ? { default: c.default } : {}),
       todos: c.todos.filter((x) => !/kept as a plain column|inferred from the column name/.test(x)),
     })),
     todos: t.todos.filter((x) => !/primary key|one-to-one|relation to|references|index/.test(x)),
   });
-  for (const t of s.tables) if (!t.synthetic) out.push(tableShape(t));
+  for (const t of tables) out.push(tableShape(t));
   for (const e of [...s.views, ...s.collections]) {
     const dbName = e.schema ? `${e.schema}.${e.name}` : e.name;
     if (!e.columns.length) {
       todos.push(`${e.kind} ${dbName} is not generated: its columns are not known`);
       continue;
     }
-    const base = identifier(pascalCase(e.name) || 'Row', 'T');
     out.push({
-      name: scope.take(e.modelNames.find((m) => /^[A-Z]\w*$/.test(m)) ?? base),
+      name: names.get(e)!,
       dbName,
       kind: e.kind,
       ...(e.comment ? { comment: e.comment } : {}),
@@ -94,7 +108,8 @@ export function shapes(s: GenSchema, scope: Scope): { shapes: Shape[]; todos: st
       todos: [],
     });
   }
-  return { shapes: out, todos };
+  const enumNames = new Map<GenEnum, string>(s.enums.map((en) => [en, names.get(en)!]));
+  return { shapes: out, todos, enumNames };
 }
 
 /** Property key: the column name, quoted when it is not a valid identifier. */
@@ -105,9 +120,7 @@ export function propertyKey(name: string): string {
 export function generateTypeScript(model: SchemaModel, options: CodegenOptions = {}): string {
   const s = analyzeSchema(model, options);
   const scope = new Scope(JS_RESERVED, (n) => `${n}Row`);
-  const enumNames = new Map<GenEnum, string>();
-  for (const en of s.enums) enumNames.set(en, scope.take(identifier(pascalCase(en.name) || 'Enum', 'E')));
-  const { shapes: list, todos } = shapes(s, scope);
+  const { shapes: list, todos, enumNames } = shapes(s, scope);
 
   const out: string[] = [];
   for (const line of headerLines(s, 'TypeScript row types')) out.push(`// ${line}`);

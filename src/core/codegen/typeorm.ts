@@ -15,13 +15,16 @@ import {
   analyzeSchema,
   headerLines,
   identifier,
-  modelBaseName,
+  modelNameRequests,
   oneLine,
+  prismaEnumName,
   relationStem,
   Scope,
   skippedTodos,
   sq,
+  takeNames,
   type CodegenOptions,
+  type NameRequest,
   type GenColumn,
   type GenEnum,
   type GenForeignKey,
@@ -30,6 +33,12 @@ import {
   type ReferentialAction,
 } from './common';
 import { JS_RESERVED } from './drizzle';
+
+/**
+ * Property names a class body cannot declare as plain fields: `constructor` is the constructor
+ * (`constructor!: string` does not compile). The column keeps its name through `@Column({ name })`.
+ */
+const CLASS_MEMBER_RESERVED = new Set(['constructor']);
 
 const ON_DELETE: Readonly<Record<ReferentialAction, string>> = {
   CASCADE: 'CASCADE',
@@ -54,14 +63,22 @@ export function generateTypeOrm(model: SchemaModel, options: CodegenOptions = {}
   const scope = new Scope(JS_RESERVED, (n) => `${n}Entity`);
   const decorators = new Set<string>(['Entity']);
 
-  const enumTypes = new Map<GenEnum, string>();
-  for (const en of s.enums) enumTypes.set(en, scope.take(identifier(camelCase(en.name).replace(/^./, (c) => c.toUpperCase()) || 'Enum', 'E')));
+  // Entity classes and enum types share the module: names the source declares come first.
+  const joinOnly = (t: GenTable) => !!t.joinOf && !t.columns.some((c) => c.todos.length);
+  const requests: NameRequest<GenEnum | GenTable>[] = [];
+  for (const en of s.enums) {
+    const declared = prismaEnumName(en, model);
+    requests.push({ key: en, base: identifier(declared ?? (camelCase(en.name).replace(/^./, (c) => c.toUpperCase()) || 'Enum'), 'E'), declared: !!declared });
+  }
+  requests.push(...modelNameRequests(s.tables.filter((t) => !joinOnly(t))));
+  const names = takeNames(scope, requests);
+  const enumTypes = new Map<GenEnum, string>(s.enums.map((en) => [en, names.get(en)!]));
 
   const infos = new Map<GenTable, EntityInfo>();
   for (const t of s.tables) {
-    const info: EntityInfo = { table: t, name: '', props: new Map(), scope: new Scope() };
-    if (t.joinOf && !t.columns.some((c) => c.todos.length)) info.joinOnly = t.joinOf;
-    else info.name = scope.take(modelBaseName(t));
+    const info: EntityInfo = { table: t, name: '', props: new Map(), scope: new Scope(CLASS_MEMBER_RESERVED, (n) => `${n}_`) };
+    if (joinOnly(t)) info.joinOnly = t.joinOf;
+    else info.name = names.get(t)!;
     for (const c of t.columns) info.props.set(c.name, info.scope.take(identifier(camelCase(c.name) || c.name, 'c')));
     infos.set(t, info);
   }
@@ -213,7 +230,7 @@ function columnMember(c: GenColumn, t: GenTable, info: EntityInfo, dialect: SqlD
       opts.push(`enum: [${c.enum.values.map(sq).join(', ')}]`);
       if (dialect === 'postgresql') opts.push(`enumName: ${sq(c.enum.name)}`);
     }
-    const def = defaultOption(c);
+    const def = defaultOption(c, dialect);
     if (def) opts.push(def);
     if (!pk && c.autoIncrement && integer) notes.push('the database generates this value (identity / serial)');
   }
@@ -222,7 +239,13 @@ function columnMember(c: GenColumn, t: GenTable, info: EntityInfo, dialect: SqlD
   const ts = tsType(c, enumTypes);
   const lines = [];
   if (notes.length) lines.push(`// TODO: ${notes.map(oneLine).join('; ')}`);
-  lines.push(`@${decorator}({ ${opts.join(', ')} })`, `${prop}!: ${ts}${c.column.nullable && !pk ? ' | null' : ''};`);
+  lines.push(`@${decorator}({ ${opts.join(', ')} })`);
+  // A uuid the source generates in the application (Prisma `@default(uuid())` on a String id…).
+  if (c.default?.kind === 'uuid' && !c.default.expression && !c.type.array) {
+    decorators.add('Generated');
+    lines.push(`@Generated('uuid')`);
+  }
+  lines.push(`${prop}!: ${ts}${c.column.nullable && !pk ? ' | null' : ''};`);
   return lines;
 }
 
@@ -236,6 +259,7 @@ function columnType(c: GenColumn, dialect: SqlDialect, notes: string[]): { type:
   let raw = sqlType({ ...t, array: false }, dialect);
   if (t.kind === 'unknown' && c.column.type.trim() && /^[A-Za-z][\w ]*$/.test(c.column.type.trim())) raw = c.column.type.trim();
   if (t.kind === 'string' && dialect === 'postgresql' && /^String$/.test(t.raw.trim())) raw = 'text';
+  if (t.kind === 'json' && dialect === 'postgresql') raw = c.plainJson ? 'json' : 'jsonb';
   const extra: string[] = [];
   const m = /^([^(]+)\(([^)]*)\)(.*)$/.exec(raw);
   let type = raw;
@@ -250,7 +274,7 @@ function columnType(c: GenColumn, dialect: SqlDialect, notes: string[]): { type:
   return { type, extra };
 }
 
-function defaultOption(c: GenColumn): string | undefined {
+function defaultOption(c: GenColumn, dialect: SqlDialect): string | undefined {
   const d = c.default;
   if (!d) return undefined;
   switch (d.kind) {
@@ -264,7 +288,13 @@ function defaultOption(c: GenColumn): string | undefined {
       return c.type.kind === 'decimal' || c.type.kind === 'bigint' ? `default: ${sq(d.text)}` : `default: ${d.text}`;
     case 'boolean':
       return `default: ${d.value}`;
+    case 'json':
+      return `default: ${sq(d.text)}`;
+    case 'emptyArray':
+      // PostgreSQL arrays: the empty array literal; elsewhere the array is a simple-json text column.
+      return dialect === 'postgresql' ? `default: () => "'{}'"` : `default: '[]'`;
     case 'null':
+    case 'unsupported':
       return undefined;
     case 'expression':
       return `default: () => ${sq(d.sql)}`;

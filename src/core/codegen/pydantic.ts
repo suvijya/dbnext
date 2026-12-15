@@ -6,8 +6,8 @@
  */
 
 import type { SchemaModel } from '../model';
-import { pascalCase, snakeCase } from '../naming';
-import { analyzeSchema, dq, headerLines, identifier, oneLine, Scope, type CodegenOptions, type GenEnum } from './common';
+import { snakeCase } from '../naming';
+import { analyzeSchema, dq, headerLines, identifier, oneLine, pyDocstring, Scope, type CodegenOptions, type GenEnum } from './common';
 import { PYTHON_RESERVED } from './sqlalchemy';
 import { shapes, type ShapeField } from './typescript';
 
@@ -21,9 +21,7 @@ const PYDANTIC_RESERVED = new Set([
 export function generatePydantic(model: SchemaModel, options: CodegenOptions = {}): string {
   const s = analyzeSchema(model, options);
   const scope = new Scope(new Set([...PYTHON_RESERVED, 'BaseModel', 'ConfigDict', 'Field', 'Any', 'Literal', 'Optional']), (n) => `${n}Row`);
-  const enumNames = new Map<GenEnum, string>();
-  for (const en of s.enums) enumNames.set(en, scope.take(identifier(pascalCase(en.name) || 'Enum', 'E')));
-  const { shapes: list, todos } = shapes(s, scope);
+  const { shapes: list, todos, enumNames } = shapes(s, scope);
   const modules = new Set<string>();
   const typing = new Set<string>();
   const pydantic = new Set<string>(['BaseModel']);
@@ -35,7 +33,7 @@ export function generatePydantic(model: SchemaModel, options: CodegenOptions = {
     for (const todo of sh.todos) lines.push(`# TODO: ${oneLine(todo)}`);
     lines.push(`class ${sh.name}(BaseModel):`);
     const kind = sh.kind === 'table' ? 'Table' : sh.kind === 'view' ? 'View' : 'Collection';
-    lines.push(`    """${kind} \`${sh.dbName}\`.${sh.comment ? ` ${oneLine(sh.comment).replace(/"""/g, "'''")}` : ''}"""`, '');
+    lines.push(`    ${pyDocstring(`${kind} \`${sh.dbName}\`.${sh.comment ? ` ${oneLine(sh.comment)}` : ''}`)}`, '');
     const fieldScope = new Scope(new Set([...PYTHON_RESERVED, ...PYDANTIC_RESERVED]), (n) => `${n}_`);
     const body: string[] = [];
     let aliases = false;
@@ -44,6 +42,11 @@ export function generatePydantic(model: SchemaModel, options: CodegenOptions = {
       const py = pythonType(f, enumNames, modules, typing);
       const args: string[] = [];
       if (f.nullable) args.push('default=None');
+      // A uuid the source generates in the application: new rows get one too.
+      else if (f.default?.kind === 'uuid' && !f.default.expression && !f.type.array) {
+        modules.add('uuid');
+        args.push(f.type.kind === 'uuid' ? 'default_factory=uuid.uuid4' : 'default_factory=lambda: str(uuid.uuid4())');
+      }
       if (name !== f.name) {
         args.push(`alias=${dq(f.name)}`);
         aliases = true;

@@ -5,7 +5,7 @@
  * join tables, unique sets, enum values). Code identifiers and relation names are not compared.
  */
 
-import { relationActions } from '../../../src/core/codegen/common';
+import { analyzeSchema, relationActions, type GenDefault } from '../../../src/core/codegen/common';
 import { logicalType, type LogicalKind } from '../../../src/core/logicalType';
 import type { Entity, SchemaModel } from '../../../src/core/model';
 import { modelFrom } from './fixtures';
@@ -105,4 +105,42 @@ export function fingerprintDiff(a: Fingerprint, b: Fingerprint): Record<string, 
     if (missing.length || extra.length) out[k] = { missing, extra };
   }
   return out;
+}
+
+/** Canonical text of a normalised default: what the database (or the ORM, for application-generated values) puts in a new row. */
+function defaultText(d: GenDefault): string | undefined {
+  switch (d.kind) {
+    case 'now':
+      return 'now';
+    case 'uuid':
+      return d.expression ? 'uuid (database)' : 'uuid (application)';
+    case 'string':
+      return JSON.stringify(d.value);
+    case 'number':
+      return String(d.value);
+    case 'boolean':
+      return String(d.value);
+    case 'json':
+      return `json ${d.text}`;
+    case 'emptyArray':
+      return '[]';
+    case 'expression':
+      return `sql ${d.sql.replace(/\s+/g, '').toLowerCase()}`;
+    default:
+      // `null` is the default of every nullable column; `unsupported` values become TODOs.
+      return undefined;
+  }
+}
+
+/** `table.column = default` for every column default the generators understand, sorted. */
+export function defaultsFingerprint(model: SchemaModel): string[] {
+  const out: string[] = [];
+  for (const t of analyzeSchema(model).tables) {
+    if (t.entity.joinTable) continue;
+    for (const c of t.columns) {
+      const text = c.default && defaultText(c.default);
+      if (text !== undefined) out.push(`${t.name}.${c.name} = ${text}`);
+    }
+  }
+  return out.sort();
 }

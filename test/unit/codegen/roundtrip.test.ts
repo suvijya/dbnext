@@ -1,8 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import { generateCode, type CodegenTargetId } from '../../../src/core/codegen';
 import type { SchemaModel } from '../../../src/core/model';
-import { prismaModel, railsModel, sqlModel } from './fixtures';
-import { fingerprint, fingerprintDiff, reparse, type Fingerprint } from './roundtrip';
+import { modelFrom, prismaModel, railsModel, sqlModel } from './fixtures';
+import { defaultsFingerprint, fingerprint, fingerprintDiff, reparse, type Fingerprint } from './roundtrip';
 
 /**
  * Generated code is parsed again by DBNext's parser for the target technology; the database it
@@ -81,4 +81,111 @@ describe('round trips through DBNext parsers', () => {
     const sqlalchemy = reparse('app/models.py', generateCode(drizzle, 'sqlalchemy'));
     expect(fingerprintDiff(fingerprint(original), fingerprint(sqlalchemy))).toEqual({});
   });
+});
+
+/** Column defaults of every kind, in the three syntaxes the generators read (SQL, Prisma, Rails). */
+const DEFAULT_FIXTURES: Record<string, () => SchemaModel> = {
+  sql: () =>
+    modelFrom([
+      {
+        path: 'db/schema.sql',
+        text: `CREATE TYPE doc_status AS ENUM ('draft', 'published');
+CREATE TABLE docs (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  status doc_status NOT NULL DEFAULT 'draft',
+  title varchar(50) NOT NULL DEFAULT 'Hello World',
+  quote text DEFAULT 'it''s',
+  seats integer NOT NULL DEFAULT 1,
+  price numeric(10,2) DEFAULT 9.5,
+  active boolean NOT NULL DEFAULT true,
+  settings jsonb NOT NULL DEFAULT '{}'::jsonb,
+  tags text[] NOT NULL DEFAULT '{}',
+  token text DEFAULT md5(random()::text),
+  created_at timestamptz NOT NULL DEFAULT now()
+);`,
+      },
+    ]),
+  prisma: () =>
+    modelFrom([
+      {
+        path: 'prisma/schema.prisma',
+        text: `datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum DocStatus {
+  draft
+  published
+}
+
+model Doc {
+  id        String    @id @default(uuid())
+  status    DocStatus @default(draft)
+  title     String    @default("Hello World")
+  quote     String?   @default("it's \\"quoted\\"")
+  empty     String    @default("")
+  seats     Int       @default(1)
+  price     Decimal?  @default(9.5)
+  active    Boolean   @default(true)
+  settings  Json      @default("{}")
+  tags      String[]  @default([])
+  token     String?   @default(dbgenerated("md5(random()::text)"))
+  createdAt DateTime  @default(now()) @map("created_at")
+
+  @@map("docs")
+}
+`,
+      },
+    ]),
+  rails: () =>
+    modelFrom([
+      {
+        path: 'db/schema.rb',
+        text: `ActiveRecord::Schema[7.1].define(version: 2024_01_01_000000) do
+  enable_extension "pgcrypto"
+
+  create_table "docs", id: :uuid, default: -> { "gen_random_uuid()" }, force: :cascade do |t|
+    t.string "status", default: "draft", null: false
+    t.string "title", limit: 50, default: "Hello World", null: false
+    t.integer "seats", default: 1, null: false
+    t.decimal "price", precision: 10, scale: 2, default: "9.5"
+    t.boolean "active", default: true, null: false
+    t.jsonb "settings", default: {}, null: false
+    t.string "tags", default: [], null: false, array: true
+    t.text "token", default: -> { "md5(random()::text)" }
+    t.datetime "created_at", default: -> { "CURRENT_TIMESTAMP" }, null: false
+  end
+end
+`,
+      },
+    ]),
+};
+
+/**
+ * Defaults the target's PARSER cannot read back (the generated code has them):
+ * - Django: the parser reads `default=` only, and database defaults are generated as `db_default=`;
+ * - Drizzle: `$defaultFn(() => crypto.randomUUID())` is read as "generated" without a value;
+ * - TypeORM: `@Generated('uuid')` is not read, nor the `default` of a `@PrimaryColumn`.
+ */
+function knownDefaultLosses(target: CodegenTargetId, defaults: string[]): string[] {
+  if (target === 'django') return defaults.filter((d) => d.endsWith('= uuid (application)'));
+  if (target === 'drizzle') return defaults.filter((d) => !d.endsWith('= uuid (application)'));
+  if (target === 'typeorm') return defaults.filter((d) => !d.startsWith('docs.id ='));
+  return defaults;
+}
+
+describe('column defaults round-trip through DBNext parsers', () => {
+  for (const target of Object.keys(PATHS) as CodegenTargetId[]) {
+    for (const fixture of Object.keys(DEFAULT_FIXTURES)) {
+      it(`${target} <- ${fixture}`, () => {
+        const model = DEFAULT_FIXTURES[fixture]();
+        const before = defaultsFingerprint(model);
+        expect(before.length).toBeGreaterThan(8);
+        const code = generateCode(model, target);
+        const after = defaultsFingerprint(reparse(PATHS[target]!, code));
+        expect(knownDefaultLosses(target, after), code).toEqual(knownDefaultLosses(target, before));
+      });
+    }
+  }
 });
