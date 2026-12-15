@@ -3,6 +3,7 @@ import type { SchemaModel } from '../core/model';
 import type { MapStatus } from '../core/protocol';
 import { registry } from '../parsers';
 import { Controller } from './controller';
+import { registerEditorFeatures } from './editorFeatures';
 
 /** Read-only view of the extension state, returned from `activate` (used by integration tests). */
 export interface DbNextApi {
@@ -17,6 +18,7 @@ export interface DbNextApi {
 export function activate(context: vscode.ExtensionContext): DbNextApi {
   const controller = new Controller(context, registry);
   context.subscriptions.push(controller);
+  context.subscriptions.push(...registerEditorFeatures(controller));
   controller.start();
   return {
     get model() {

@@ -22,6 +22,7 @@ const root = resolve(here, '..', '..');
 const SUITES = [
   { name: 'suite', entry: 'suite.ts', fixture: 'fixture', open: (ws) => ws },
   { name: 'multiroot', entry: 'multiroot.suite.ts', fixture: 'multiroot', open: (ws) => join(ws, 'dbnext.code-workspace') },
+  { name: 'editor', entry: 'editor.suite.ts', fixture: 'fixture', open: (ws) => ws },
 ];
 
 async function bundle(entry, outFile) {

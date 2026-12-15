@@ -192,6 +192,25 @@
         "command": "dbnext.showLog",
         "title": "Show Scan Log",
         "category": "DBNext"
+      },
+      {
+        "command": "dbnext.goToTable",
+        "title": "Go to Table…",
+        "category": "DBNext",
+        "icon": "$(search)"
+      },
+      {
+        "command": "dbnext.findUsages",
+        "title": "Find Usages of Table",
+        "category": "DBNext",
+        "icon": "$(references)"
+      }
+    ],
+    "keybindings": [
+      {
+        "command": "dbnext.goToTable",
+        "key": "ctrl+alt+d",
+        "mac": "cmd+alt+shift+d"
       }
     ],
     "viewsContainers": {
@@ -293,6 +312,11 @@
           "command": "dbnext.openSource",
           "when": "view == dbnext.schema && viewItem =~ /^(entity|column|enum|engineEvidence|relation|warning)$/",
           "group": "navigation@2"
+        },
+        {
+          "command": "dbnext.findUsages",
+          "when": "view == dbnext.schema && viewItem =~ /^(entity|externalEntity)$/",
+          "group": "navigation@3"
         }
       ],
       "commandPalette": [
@@ -430,6 +454,11 @@
           "type": "boolean",
           "default": false,
           "description": "Rewrite the Markdown DB map file automatically after every scan (only if it already exists or was exported once)."
+        },
+        "dbnext.codeLens": {
+          "type": "boolean",
+          "default": true,
+          "description": "Show a CodeLens above every table or model definition found by the scan (`users · 12 columns · 3 out · 5 in | Show in DB Map | Find Usages`)."
         }
       }
     }
