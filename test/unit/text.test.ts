@@ -162,6 +162,40 @@ describe('Code views per language', () => {
     const c = code(src, 'dbml');
     expect(c.closing(src.indexOf('{'))).toBe(src.length - 1);
   });
+
+  it('swift: nested comments, interpolation with nested strings, raw and multi-line strings', () => {
+    const src = [
+      'let a = 1 /* x /* y */ z } */ let b = 2',
+      'let s = "a \\(f("}")) {" ; let c = 3',
+      'let r = #"raw " { \\(x)"# ; let d = 4',
+      'let m = """',
+      '  multi { " line',
+      '  """',
+      'let e = 5',
+      'let k = \\Post.author',
+    ].join('\n');
+    const c = code(src, 'swift');
+    for (const v of ['let b = 2', 'let c = 3', 'let d = 4', 'let e = 5', '\\Post.author']) expect(c.masked).toContain(v);
+    expect(c.masked).not.toContain('z }');
+    expect(c.masked).not.toContain('multi');
+    expect(c.masked).not.toContain('raw');
+  });
+
+  it('dart: raw strings, ${} interpolation with nested strings, triple quotes and nested comments', () => {
+    const src = [
+      "var a = 'x ${f('}')} {'; var b = 2;",
+      "var r = r'C:\\{'; var c = 3;",
+      'var t = """',
+      '  { multi',
+      '"""; var d = 4;',
+      '/* a /* b */ } */ var e = 5;',
+      'var h = "$name {"; var f = 6;',
+    ].join('\n');
+    const c = code(src, 'dart');
+    for (const v of ['var b = 2;', 'var c = 3;', 'var d = 4;', 'var e = 5;', 'var f = 6;']) expect(c.masked).toContain(v);
+    expect(c.masked).not.toContain('multi');
+    expect(c.closing(src.indexOf('{'))).toBe(-1);
+  });
 });
 
 describe('Code structure helpers', () => {

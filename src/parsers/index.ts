@@ -41,6 +41,10 @@ import { sqlmodelParser } from './sqlmodel';
 import { tortoiseParser } from './tortoise';
 import { typeormParser } from './typeorm';
 import { zmodelParser } from './zmodel';
+import { roomParser } from './room';
+import { coredataParser } from './coredata';
+import { swiftdataParser } from './swiftdata';
+import { driftParser } from './drift';
 
 export const parsers: readonly SchemaParser[] = [
   // Schema languages and migrations
@@ -83,6 +87,11 @@ export const parsers: readonly SchemaParser[] = [
   graphqlParser,
   zmodelParser,
   mongovalidatorParser,
+  // Mobile
+  roomParser,
+  coredataParser,
+  swiftdataParser,
+  driftParser,
 ];
 
 export const registry: ParserRegistry = { parsers, engines: engineDetector };

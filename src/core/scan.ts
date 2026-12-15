@@ -200,7 +200,8 @@ function parserExtensions(registry: ParserRegistry): string[] {
   const exts = new Set<string>();
   for (const p of registry.parsers) {
     if (p.filePatterns?.length) continue;
-    for (const e of p.extensions) exts.add(e.replace(/^\./, '').toLowerCase());
+    // `''` (extension-less files) is only meaningful with `filePatterns`: `**/*.` would match nothing.
+    for (const e of p.extensions) if (e) exts.add(e.replace(/^\./, '').toLowerCase());
   }
   return [...exts].sort();
 }
@@ -221,6 +222,7 @@ const STRONG_FILE_PATTERNS = [
   '**/schema.{ts,js}',
   '**/*DbContext.cs',
   '**/*ModelSnapshot.cs',
+  '**/*.drift',
 ];
 
 const PRIORITY_DIRS = [

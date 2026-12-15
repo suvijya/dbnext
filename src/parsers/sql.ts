@@ -2,10 +2,11 @@
  * SQL DDL parser (all dialects + migration conventions).
  *
  * Reads `CREATE / ALTER / DROP TABLE | VIEW | TYPE | INDEX`, `COMMENT ON`, `RENAME TABLE` and
- * `EXEC sp_rename` statements from `.sql` / `.ddl` / `.cql` files written for PostgreSQL (incl.
+ * `EXEC sp_rename` statements from `.sql` / `.ddl` / `.cql` / `.drift` files written for PostgreSQL (incl.
  * pg_dump / Rails structure.sql / Supabase), MySQL / MariaDB (incl. mysqldump), SQLite, SQL Server
  * (GO batches, [brackets], sp_rename), Oracle (VARCHAR2, `/` terminators), CockroachDB, ClickHouse,
- * DuckDB, Snowflake, BigQuery and Cassandra CQL.
+ * DuckDB, Snowflake, BigQuery and Cassandra CQL. Drift's `.drift` files are SQLite DDL plus Dart
+ * imports, named queries and `MAPPED BY` / `AS RowClass` annotations, which the statement reader skips.
  *
  * Everything else (INSERT / GRANT / POLICY / FUNCTION / PROCEDURE / TRIGGER / SEQUENCE / EXTENSION…)
  * is ignored. Pure, synchronous, never throws – returns partial results on malformed input.
@@ -1371,6 +1372,8 @@ interface EngineMatch {
 
 function detectEngine(code: Code, ext: string, mysqlStyle: boolean): EngineMatch | null {
   if (ext === '.cql') return { engine: 'cassandra', detail: 'Cassandra CQL file', offset: 0 };
+  // Drift runs on SQLite; its Dart snippets in backticks must not look like MySQL quoting.
+  if (ext === '.drift') return { engine: 'sqlite', detail: 'Drift (.drift) file', offset: 0 };
   // Sniff on the MASKED view so dialect keywords that merely occur inside string literals or
   // comments (an INSERT with `'serial number'`, a DEFAULT of `'uses AUTO_INCREMENT'`, a
   // "serial number" remark) can never be mistaken for real DDL and flip the engine.
@@ -1500,13 +1503,13 @@ function parse(file: { path: string; text: string }): ParseResult {
 
 function detect(file: { path: string; text: string }): boolean {
   const ext = extOf(file.path);
-  if (ext !== '.sql' && ext !== '.ddl' && ext !== '.cql') return false;
+  if (ext !== '.sql' && ext !== '.ddl' && ext !== '.cql' && ext !== '.drift') return false;
   return /\b(?:CREATE|ALTER|DROP)\b/i.test(file.text);
 }
 
 export const sqlParser: SchemaParser = {
   kind: 'sql',
-  extensions: ['.sql', '.ddl', '.cql'],
+  extensions: ['.sql', '.ddl', '.cql', '.drift'],
   detect,
   parse,
 };

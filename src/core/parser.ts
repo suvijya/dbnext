@@ -11,7 +11,11 @@ import type { Column, ParseResult, SourceFile, SourceKind, SourceRef } from './m
 export interface SchemaParser {
   /** Source kind this parser produces. A module may export several parsers. */
   readonly kind: SourceKind;
-  /** Lower-case file extensions this parser may handle, with the dot: `['.ts', '.js']`. */
+  /**
+   * Lower-case file extensions this parser may handle, with the dot: `['.ts', '.js']`. `''` stands
+   * for files without an extension (e.g. Core Data's `Model.xcdatamodel/contents`); it is only
+   * allowed together with `filePatterns`, which then decide alone which of those files are searched.
+   */
   readonly extensions: readonly string[];
   /**
    * Optional workspace-relative globs that restrict which files are searched for this parser, for

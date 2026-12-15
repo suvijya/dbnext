@@ -35,7 +35,9 @@ export type Lang =
   | 'elixir'
   | 'sql'
   | 'prisma'
-  | 'dbml';
+  | 'dbml'
+  | 'swift'
+  | 'dart';
 
 /** A trimmed slice of a {@link Code}. `text` comes from the comment-stripped view. */
 export interface Span {
@@ -149,6 +151,10 @@ class Lexer {
         return this.prisma(i, ch);
       case 'dbml':
         return this.dbml(i, ch);
+      case 'swift':
+        return this.swift(i, ch);
+      case 'dart':
+        return this.dart(i, ch);
     }
   }
 
@@ -608,6 +614,106 @@ class Lexer {
     if (ch === '`') return this.quoted(i, '`', false, false, false);
     return i;
   }
+
+  // ── Swift ──
+
+  /**
+   * Swift: `//`, nested block comments, `"…"` / `"""…"""` with `\(…)` interpolation (which may contain
+   * strings of its own) and raw strings `#"…"#` (any number of `#`, no escapes or interpolation).
+   */
+  private swift(i: number, ch: string): number {
+    const t = this.t;
+    if (ch === '/') return this.cLike(i, ch, { nested: true });
+    if (ch === '#' && !isIdentChar(t[i - 1])) {
+      let h = 0;
+      while (t[i + h] === '#') h++;
+      if (t[i + h] !== '"') return i;
+      const q = t.startsWith('"""', i + h) ? '"""' : '"';
+      const closer = q + '#'.repeat(h);
+      const cs = i + h + q.length;
+      const e = t.indexOf(closer, cs);
+      return e < 0 ? this.str(i, this.n, cs, this.n) : this.str(i, e + closer.length, cs, e);
+    }
+    if (ch === '"') return this.interpolated(i, t.startsWith('"""', i) ? '"""' : '"', '\\(', ')');
+    return i;
+  }
+
+  // ── Dart ──
+
+  /**
+   * Dart: `//`, nested block comments, `'…'` / `"…"` / `'''…'''` / `"""…"""` with `${…}` interpolation and
+   * raw strings (`r'…'`, no escapes or interpolation).
+   */
+  private dart(i: number, ch: string): number {
+    const t = this.t;
+    if (ch === '/') return this.cLike(i, ch, { nested: true });
+    if (ch === 'r' && (t[i + 1] === "'" || t[i + 1] === '"') && !isIdentChar(t[i - 1])) {
+      const q = t[i + 1];
+      const q3 = q + q + q;
+      if (t.startsWith(q3, i + 1)) {
+        const e = t.indexOf(q3, i + 4);
+        return e < 0 ? this.str(i, this.n, i + 4, this.n) : this.str(i, e + 3, i + 4, e);
+      }
+      return this.quoted(i + 1, q, false, false, false, i);
+    }
+    if (ch === "'" || ch === '"') {
+      const q3 = ch + ch + ch;
+      return this.interpolated(i, t.startsWith(q3, i) ? q3 : ch, '${', '}');
+    }
+    return i;
+  }
+
+  /**
+   * String delimited by `q` (`"`, `'`, or a triple quote, which may span lines) with backslash
+   * escapes and interpolations opened by `open` (`\(` or `${`) and closed by the matching `close`;
+   * interpolated code may contain nested strings. Returns the offset after the closing quote.
+   */
+  private interpolated(i: number, q: string, open: string, close: string): number {
+    const r = this.skipInterpolated(i, q, open, close);
+    return this.str(i, r.end, i + q.length, r.closed ? r.end - q.length : r.end);
+  }
+
+  private skipInterpolated(i: number, q: string, open: string, close: string): { end: number; closed: boolean } {
+    const t = this.t;
+    const multiline = q.length === 3;
+    let j = i + q.length;
+    while (j < this.n) {
+      const c = t[j];
+      if (t.startsWith(open, j)) {
+        j = this.skipInterpolation(j + open.length, open, close);
+        continue;
+      }
+      if (c === '\\') {
+        j += 2;
+        continue;
+      }
+      if (t.startsWith(q, j)) return { end: j + q.length, closed: true };
+      if (c === '\n' && !multiline) return { end: j, closed: false };
+      j++;
+    }
+    return { end: this.n, closed: false };
+  }
+
+  /** Code inside an interpolation, starting after its opener. Returns the offset after the matching `close`. */
+  private skipInterpolation(j: number, open: string, close: string): number {
+    const t = this.t;
+    const opener = open[open.length - 1];
+    let depth = 1;
+    while (j < this.n) {
+      const c = t[j];
+      if (c === '"' || c === "'") {
+        const q = t.startsWith(c + c + c, j) ? c + c + c : c;
+        j = this.skipInterpolated(j, q, open, close).end;
+      } else if (c === '\n' && depth === 1 && opener === '(') {
+        return j; // a Swift interpolation never spans lines in a single-line string: stop the damage
+      } else {
+        if (c === opener) depth++;
+        else if (c === close && --depth === 0) return j + 1;
+        j++;
+      }
+    }
+    return this.n;
+  }
 }
 
 function blank(text: string, regions: readonly Region[], strings: boolean): string {
@@ -700,6 +806,8 @@ const NAMED_STYLES: Readonly<Record<Lang, NamedStyle>> = {
   elixir: { eq: false, colon: true, rocket: true },
   prisma: { eq: false, colon: true, rocket: false },
   dbml: { eq: false, colon: true, rocket: false },
+  swift: { eq: false, colon: true, rocket: false },
+  dart: { eq: false, colon: true, rocket: false },
 };
 
 const NAMED_EQ = /^([A-Za-z_]\w*)\s*=(?![=>~])\s*/;
