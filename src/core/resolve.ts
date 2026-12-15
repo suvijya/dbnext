@@ -51,6 +51,7 @@ import { applyAppleModelRules } from './appleModels';
 import { camelCase, defaultTableName, naturalCompare, pascalCase, pluralize, shortName, singularize, snakeCase } from './naming';
 import { baseName, column, dirName } from './parser';
 import { cleanName, cleanText, sanitizeParseResult } from './sanitize';
+import { normalizePredicate } from './text';
 
 // ─────────────────────────────────────────────────────────────────────────────────────────────
 // Public API
@@ -197,7 +198,9 @@ function applyPatch(c: Column, set: ColumnPatch): void {
 function sameIndex(a: IndexDef, b: IndexDef): boolean {
   if (a.name && b.name && same(a.name, b.name)) return true;
   // A partial index (or one using another method) is a different index from the plain one on the same columns.
-  if ((a.where ?? '') !== (b.where ?? '') || (a.using ?? '') !== (b.using ?? '')) return false;
+  // Predicates are compared normalised: schema.rb / pg_dump write `(deleted_at IS NULL)`, migrations `deleted_at IS NULL`.
+  if (!same(a.using ?? '', b.using ?? '')) return false;
+  if ((a.where ?? '') !== (b.where ?? '') && normalizePredicate(a.where) !== normalizePredicate(b.where)) return false;
   return a.unique === b.unique && a.columns.length === b.columns.length && a.columns.every((c, i) => same(c, b.columns[i]));
 }
 
@@ -814,7 +817,13 @@ class Store {
 function addIndex(e: WEntity, ix: IndexDef): void {
   if (!ix.columns?.length) return;
   const copy: IndexDef = { ...ix, columns: [...ix.columns] };
-  const i = e.indexes.findIndex((x) => sameIndex(x, copy));
+  // An unnamed index is the same as a matching named one: merge into that (keeping its spelling).
+  let i = copy.name ? -1 : e.indexes.findIndex((x) => !!x.name && sameIndex(x, copy));
+  if (i >= 0) {
+    e.indexes[i] = { ...copy, ...e.indexes[i] };
+    return;
+  }
+  i = e.indexes.findIndex((x) => sameIndex(x, copy));
   if (i >= 0) e.indexes[i] = { ...e.indexes[i], ...copy, name: copy.name ?? e.indexes[i].name };
   else e.indexes.push(copy);
 }
@@ -1042,7 +1051,10 @@ function mergeDefinitionOverMigration(d: WEntity, m: WEntity): WEntity {
   }
   const indexes = [...d.indexes];
   for (const ix of m.indexes) {
-    if (ix.columns.every((c) => findColumn(columns, c)) && !indexes.some((x) => sameIndex(x, ix))) indexes.push(ix);
+    if (!ix.columns.every((c) => findColumn(columns, c))) continue;
+    const i = indexes.findIndex((x) => sameIndex(x, ix));
+    if (i < 0) indexes.push(ix);
+    else if (!indexes[i].name && ix.name) indexes[i] = { ...indexes[i], name: ix.name }; // the definition wins, the history names it
   }
   const models = [...d.models];
   for (const t of m.models) if (!models.some((x) => x.kind === t.kind && same(x.name, t.name))) models.push(t);

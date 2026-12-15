@@ -4,7 +4,7 @@ import { buildModel } from '../../../src/core/resolve';
 import { parseFile } from '../../../src/core/scan';
 import { registry } from '../../../src/parsers';
 import { jpaParser } from '../../../src/parsers/jpa';
-import { roomParser } from '../../../src/parsers/room';
+import { inferKotlinType, roomParser } from '../../../src/parsers/room';
 
 const parse = (path: string, text: string) => roomParser.parse({ path, text });
 const entity = (r: { entities: RawEntity[] }, name: string) => r.entities.find((e) => e.name === name)!;
@@ -333,6 +333,186 @@ object Db {
   it('returns partial results for half-typed files without throwing', () => {
     const r = parse('Broken.kt', 'import androidx.room.*\n@Entity(tableName = "a")\ndata class A(@PrimaryKey val id: Long, val name: Str');
     expect(r.entities[0]?.name).toBe('a');
+  });
+});
+
+describe('roomParser – Kotlin properties without a type', () => {
+  const NOTE = `package a
+
+import androidx.room.ColumnInfo
+import androidx.room.Embedded
+import androidx.room.Entity
+import androidx.room.Ignore
+import androidx.room.PrimaryKey
+
+enum class Priority { LOW, HIGH }
+
+data class Geo(var lat: Double = 0.0, var lng: Double = 0.0)
+
+@Entity(tableName = "notes")
+class Note {
+    @PrimaryKey(autoGenerate = true)
+    var id = 0L
+    var title = ""
+    @ColumnInfo(name = "is_done")
+    var done = false
+    var createdAt = System.currentTimeMillis()
+    var updatedAt = Date()
+    var seenAt = Instant.now()
+    var uuid = UUID.randomUUID().toString()
+    var priority = Priority.LOW
+    var rating = 4.5f
+    var weight = 1.5
+    var count = 3
+    var big = 3_000_000_000
+    var initial = 'x'
+    var data = byteArrayOf()
+    @Embedded var geo = Geo()
+    var mystery = compute()
+    var explicit: Int = 0
+    val lazyThing by lazy { 1 }
+    val typedLazy: Int by lazy { 2 }
+    var tags = listOf<String>()
+    var cache = mutableMapOf<String, Int>()
+    @ColumnInfo(name = "labels") var labels = emptyList<String>()
+    @Ignore
+    var transientUi = 0
+    val computed get() = title.length
+}
+`;
+  const r = parse('Note.kt', NOTE);
+  const note = entity(r, 'notes');
+
+  it('keeps them as columns with the type of their initializer', () => {
+    expect(note.columns.map((c) => [c.name, c.type])).toEqual([
+      ['id', 'Long'],
+      ['title', 'String'],
+      ['is_done', 'Boolean'],
+      ['createdAt', 'Long'],
+      ['updatedAt', 'Date'],
+      ['seenAt', 'Instant'],
+      ['uuid', 'String'],
+      ['priority', 'Priority'],
+      ['rating', 'Float'],
+      ['weight', 'Double'],
+      ['count', 'Int'],
+      ['big', 'Long'],
+      ['initial', 'Char'],
+      ['data', 'ByteArray'],
+      ['lat', 'Double'],
+      ['lng', 'Double'],
+      ['mystery', ''],
+      ['explicit', 'Int'],
+      ['labels', 'List'],
+    ]);
+    expect(col(note, 'id')).toMatchObject({ primaryKey: true, generated: true, nullable: false });
+    expect(col(note, 'title').nullable).toBe(false);
+    expect(col(note, 'priority').enumRef).toBe('Priority');
+  });
+
+  it('skips delegated, computed, @Ignore and collection-initialised properties', () => {
+    for (const n of ['lazyThing', 'typedLazy', 'transientUi', 'computed', 'tags', 'cache']) expect(cols(note)).not.toContain(n);
+  });
+
+  it('infers Kotlin literal and constructor types', () => {
+    const t = (init: string) => inferKotlinType(init)?.type;
+    expect([t('0'), t('-1'), t('0L'), t('0x1F'), t('1u'), t('1uL'), t('0.0'), t('1e3'), t('0f'), t('.5F')]).toEqual(['Int', 'Int', 'Long', 'Int', 'UInt', 'ULong', 'Double', 'Double', 'Float', 'Float']);
+    expect([t('""'), t('"""a"""'), t('"a" + b'), t("'c'"), t('true'), t('false')]).toEqual(['String', 'String', 'String', 'Char', 'Boolean', 'Boolean']);
+    expect([t('Date()'), t('java.util.Date()'), t('LocalDate.now()'), t('BigDecimal.ZERO'), t('Status.ACTIVE'), t('Instant.now().toEpochMilli()'), t('null')]).toEqual(['Date', 'Date', 'LocalDate', 'BigDecimal', 'Status', '', '']);
+    expect(inferKotlinType('listOf()')).toEqual({ type: 'List', collection: true });
+    expect(inferKotlinType('HashMap()')).toEqual({ type: 'Map', collection: true });
+    expect(inferKotlinType('intArrayOf(1)')).toEqual({ type: 'Array', collection: true });
+    expect(inferKotlinType(undefined)).toBeUndefined();
+  });
+});
+
+describe('roomParser – constants in annotation arguments', () => {
+  const USER = `package a
+
+import androidx.room.ColumnInfo
+import androidx.room.Entity
+import androidx.room.ForeignKey
+import androidx.room.Index
+import androidx.room.PrimaryKey
+
+@Entity(tableName = User.TABLE_NAME, indices = [Index(value = [COL_NAME], name = Db.IDX_NAME)])
+data class User(
+    @PrimaryKey @ColumnInfo(name = COL_ID) val id: Long,
+    @ColumnInfo(name = COL_NAME) val name: String,
+    @ColumnInfo(name = TABLE_NAME + "_note") val note: String,
+) {
+    companion object {
+        const val TABLE_NAME = "app_users"
+    }
+}
+
+object Db {
+    const val PREFIX = "t_"
+    const val SESSIONS = PREFIX + "sessions"
+    const val IDX_NAME = "idx_user_name"
+}
+
+const val COL_ID = "user_id"
+const val COL_NAME: String = "display_name"
+
+@Entity(tableName = Db.SESSIONS, foreignKeys = [ForeignKey(entity = User::class, parentColumns = [COL_ID], childColumns = ["owner"])])
+data class Session(@PrimaryKey val token: String, val owner: Long)
+
+@Entity(tableName = Tables.AUDIT)
+data class Audit(@PrimaryKey @ColumnInfo(name = Cols.ID) val id: Long)
+`;
+  const r = parse('User.kt', USER);
+
+  it('resolves const val constants of the file (companion objects, objects, top level, concatenation)', () => {
+    expect(r.entities.map((e) => [e.name, e.nameCertainty])).toEqual([
+      ['app_users', 2],
+      ['t_sessions', 2],
+      ['Audit', 0],
+    ]);
+    expect(cols(entity(r, 'app_users'))).toEqual(['user_id', 'display_name', 'app_users_note']);
+    expect(entity(r, 'app_users').indexes).toEqual([expect.objectContaining({ columns: ['display_name'], name: 'idx_user_name' })]);
+    expect(r.relations[0]).toMatchObject({ from: { name: 't_sessions' }, fromColumns: ['owner'], to: { model: 'User' }, toColumns: ['user_id'] });
+  });
+
+  it('falls back to the class / field name with a warning when the constant is defined elsewhere', () => {
+    expect(cols(entity(r, 'Audit'))).toEqual(['id']);
+    expect(r.warnings).toEqual([
+      { line: 31, message: 'Room: constant Tables.AUDIT is not defined in this file; the table name falls back to the class name "Audit".' },
+      { line: 32, message: 'Room: constant Cols.ID is not defined in this file; the column name falls back to the field name "id".' },
+    ]);
+  });
+
+  it('resolves Java static final String constants', () => {
+    const java = parse('Book.java', `package a;
+import androidx.room.*;
+
+@Entity(tableName = Book.TABLE)
+public class Book {
+    public static final String TABLE = "books";
+    static final String COL_TITLE = "book_title";
+    @PrimaryKey public long id;
+    @ColumnInfo(name = COL_TITLE) public String title;
+}
+`);
+    expect(java.entities[0]).toMatchObject({ name: 'books', nameCertainty: 2 });
+    expect(cols(java.entities[0])).toEqual(['id', 'book_title']);
+    expect(java.warnings).toBeUndefined();
+  });
+
+  it('stays fast on cyclic and exponentially growing constant chains', () => {
+    const lines = ['import androidx.room.*', 'const val C0 = "ab"', 'const val LOOP_A = LOOP_B', 'const val LOOP_B = LOOP_A'];
+    for (let i = 1; i <= 40; i++) lines.push(`const val C${i} = ${Array(30).fill(`C${i - 1}`).join(' + ')}`);
+    lines.push('@Entity(tableName = C40) data class A(@PrimaryKey @ColumnInfo(name = LOOP_A) val id: Long)');
+    const t0 = Date.now();
+    const res = parse('A.kt', lines.join('\n'));
+    expect(Date.now() - t0).toBeLessThan(2000);
+    expect(res.entities[0]).toMatchObject({ name: 'A', nameCertainty: 0 }); // too long to be a name: unresolved
+    expect(cols(res.entities[0])).toEqual(['id']);
+  });
+
+  it('links a guessed table name to the explicitly named table of the same model', () => {
+    const m = model({ 'a/Audit.kt': USER.slice(USER.indexOf('@Entity(tableName = Tables.AUDIT)')).replace(/^/, 'import androidx.room.*\n') });
+    expect(m.entities.map((e) => [e.name, e.provenance?.derivation])).toEqual([['Audit', 'guessed']]);
   });
 });
 

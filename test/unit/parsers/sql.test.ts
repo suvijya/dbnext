@@ -359,6 +359,38 @@ describe('CREATE VIEW', () => {
 // Enum lifecycle (CREATE / ALTER / DROP TYPE)
 // ─────────────────────────────────────────────────────────────────────────────────────────────
 
+describe('schema-qualified column types', () => {
+  it('reads app.order_status (also quoted) as the type and links the enum', () => {
+    const sql = [
+      'CREATE SCHEMA app;',
+      "CREATE TYPE app.order_status AS ENUM ('a', 'b');",
+      'CREATE TYPE app."Order Kind" AS ENUM (\'x\', \'y\');',
+      "CREATE TYPE \"app\".\"priority\" AS ENUM ('lo', 'hi');",
+      'CREATE TABLE app.orders (',
+      '  id int PRIMARY KEY,',
+      '  status app.order_status NOT NULL,',
+      '  kind app."Order Kind",',
+      '  prio "app"."priority" DEFAULT \'lo\',',
+      '  history app.order_status[],',
+      '  created timestamp with time zone',
+      ');',
+      'ALTER TABLE app.orders ADD COLUMN previous app . order_status;',
+    ].join('\n');
+    const r = resolveSchema([fr('schema.sql', sql)]);
+    const orders = r.entities.find((e) => e.name === 'orders')!;
+    expect(orders.columns.map((c) => [c.name, c.type, c.nullable, c.isArray ?? false, c.enumRef ?? null])).toEqual([
+      ['id', 'int', false, false, null],
+      ['status', 'app.order_status', false, false, 'app.order_status'],
+      ['kind', 'app."Order Kind"', true, false, 'app.order kind'],
+      ['prio', '"app"."priority"', true, false, 'app.priority'],
+      ['history', 'app.order_status[]', true, true, 'app.order_status'],
+      ['created', 'timestamp with time zone', true, false, null],
+      ['previous', 'app.order_status', true, false, 'app.order_status'],
+    ]);
+    expect(col(orders, 'prio')!.default).toBe("'lo'");
+  });
+});
+
 describe('enum lifecycle', () => {
   it('creates, extends (ALTER TYPE ADD VALUE) and renames enums', () => {
     const defs = `CREATE TYPE mood AS ENUM ('ok', 'good');`;

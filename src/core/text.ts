@@ -673,46 +673,49 @@ class Lexer {
     return this.str(i, r.end, i + q.length, r.closed ? r.end - q.length : r.end);
   }
 
+  /**
+   * Scans the string at `i` and the strings nested in its interpolations. Iterative (an explicit
+   * stack of open strings / interpolations), so pathological nesting cannot overflow the call stack.
+   */
   private skipInterpolated(i: number, q: string, open: string, close: string): { end: number; closed: boolean } {
     const t = this.t;
-    const multiline = q.length === 3;
+    const opener = open[open.length - 1];
+    /** Open strings (`q` = their quote) and interpolations (`q` = '', `depth` = bracket depth). */
+    const stack: { q: string; depth: number }[] = [{ q, depth: 0 }];
     let j = i + q.length;
     while (j < this.n) {
+      const top = stack[stack.length - 1];
       const c = t[j];
-      if (t.startsWith(open, j)) {
-        j = this.skipInterpolation(j + open.length, open, close);
-        continue;
-      }
-      if (c === '\\') {
-        j += 2;
-        continue;
-      }
-      if (t.startsWith(q, j)) return { end: j + q.length, closed: true };
-      if (c === '\n' && !multiline) return { end: j, closed: false };
-      j++;
-    }
-    return { end: this.n, closed: false };
-  }
-
-  /** Code inside an interpolation, starting after its opener. Returns the offset after the matching `close`. */
-  private skipInterpolation(j: number, open: string, close: string): number {
-    const t = this.t;
-    const opener = open[open.length - 1];
-    let depth = 1;
-    while (j < this.n) {
-      const c = t[j];
-      if (c === '"' || c === "'") {
-        const q = t.startsWith(c + c + c, j) ? c + c + c : c;
-        j = this.skipInterpolated(j, q, open, close).end;
-      } else if (c === '\n' && depth === 1 && opener === '(') {
-        return j; // a Swift interpolation never spans lines in a single-line string: stop the damage
+      if (top.q) {
+        // Inside a string.
+        if (t.startsWith(open, j)) {
+          stack.push({ q: '', depth: 1 });
+          j += open.length;
+        } else if (c === '\\') {
+          j += 2;
+        } else if (t.startsWith(top.q, j)) {
+          stack.pop();
+          j += top.q.length;
+          if (!stack.length) return { end: j, closed: true };
+        } else if (c === '\n' && top.q.length !== 3) {
+          // An unclosed single-line string ends at the line break (the enclosing interpolation goes on from there).
+          stack.pop();
+          if (!stack.length) return { end: j, closed: false };
+        } else j++;
+      } else if (c === '"' || c === "'") {
+        // Inside an interpolation: a nested string.
+        const nq = t.startsWith(c + c + c, j) ? c + c + c : c;
+        stack.push({ q: nq, depth: 0 });
+        j += nq.length;
+      } else if (c === '\n' && top.depth === 1 && opener === '(') {
+        stack.pop(); // a Swift interpolation never spans lines in a single-line string: stop the damage
       } else {
-        if (c === opener) depth++;
-        else if (c === close && --depth === 0) return j + 1;
+        if (c === opener) top.depth++;
+        else if (c === close && --top.depth === 0) stack.pop();
         j++;
       }
     }
-    return this.n;
+    return { end: this.n, closed: false };
   }
 }
 
@@ -1248,6 +1251,133 @@ export function splitQualified(name: string): string[] {
   parts.push(cur);
   return parts.map((p) => unquoteIdent(p)).filter((p) => p !== '');
 }
+
+const CAST_TYPE_WORDS = new Set(['varying', 'precision', 'without', 'with', 'time', 'zone']);
+
+/**
+ * Comparison key of a SQL predicate (a partial index's `WHERE`): `(deleted_at IS NULL)`,
+ * `deleted_at  is null` and `"deleted_at" IS NULL` give the same key, as do pg_dump's
+ * `((status)::text = 'active'::text)` and `status = 'active'`, or `((a > 1) AND (b < 2))` and
+ * `a > 1 AND b < 2`. Whitespace is collapsed, words outside quotes are lower-cased, simple quoted
+ * identifiers unquoted (`"Name"` stays: it is case-sensitive), PostgreSQL casts dropped, and
+ * redundant parentheses removed: around a single term, around a group that only AND / OR / NOT
+ * or brackets surround (everything else binds tighter), and around the whole predicate.
+ * String literals are kept as written. Not meant for display. Over 2000 characters only the
+ * whitespace is collapsed (bounded work on pathological input).
+ */
+export function normalizePredicate(sql: string | undefined): string {
+  if (!sql) return '';
+  if (sql.length > 2000) return sql.replace(/\s+/g, ' ').trim();
+  const s = sql;
+  const toks: string[] = [];
+  let i = 0;
+  while (i < s.length) {
+    const c = s[i];
+    if (c === ' ' || c === '\t' || c === '\n' || c === '\r' || c === '\f') {
+      i++;
+    } else if (c === "'") {
+      let j = i + 1;
+      while (j < s.length && (s[j] !== "'" || s[j + 1] === "'")) j += s[j] === "'" ? 2 : 1;
+      toks.push(s.slice(i, j + 1));
+      i = j + 1;
+    } else if (c === '"' || c === '`' || (c === '[' && /^\[[A-Za-z_][\w$ ]*\]/.test(s.slice(i, i + 130)))) {
+      const close = c === '[' ? ']' : c;
+      let j = i + 1;
+      while (j < s.length && s[j] !== close) j++;
+      const inner = s.slice(i + 1, j);
+      const simple = c === '"' ? /^[a-z_][a-z\d_$]*$/.test(inner) : /^[A-Za-z_][\w$]*$/.test(inner);
+      toks.push(simple ? inner.toLowerCase() : s.slice(i, j + 1));
+      i = j + 1;
+    } else if (isIdentChar(c) && c !== '$') {
+      let j = i + 1;
+      while (j < s.length && (isIdentChar(s[j]) || (s[j] === '.' && /\d/.test(c)))) j++;
+      toks.push(s.slice(i, j).toLowerCase());
+      i = j;
+    } else {
+      const two = s.slice(i, i + 2);
+      const op = two === '!=' ? '<>' : ['<>', '<=', '>=', '::', '||'].includes(two) ? two : c;
+      toks.push(op);
+      i += op === '<>' ? 2 : op.length;
+    }
+  }
+  // Drop PostgreSQL casts: `::text`, `::character varying(20)`, `::public.mood[]`.
+  const out: string[] = [];
+  for (let k = 0; k < toks.length; k++) {
+    if (toks[k] !== '::') {
+      out.push(toks[k]);
+      continue;
+    }
+    k++;
+    while (toks[k + 1] === '.' && toks[k + 2] !== undefined) k += 2;
+    while (CAST_TYPE_WORDS.has(toks[k + 1])) k++;
+    if (toks[k + 1] === '(') {
+      let depth = 0;
+      for (k++; k < toks.length; k++) {
+        if (toks[k] === '(') depth++;
+        else if (toks[k] === ')' && --depth === 0) break;
+      }
+    }
+    while (toks[k + 1] === '[' && toks[k + 2] === ']') k += 2;
+  }
+  // Redundant parentheses (never a call's argument list): `( x )` around a single term, and a group
+  // with no AND / OR inside that only AND / OR / NOT / brackets surround; then the outer ones.
+  let t = out;
+  const isCall = (prev: string | undefined) => prev !== undefined && /^[a-z_]/.test(prev) && !PREDICATE_WORDS.has(prev);
+  const loose = (tok: string | undefined) => tok === undefined || tok === '(' || tok === ')' || tok === 'and' || tok === 'or' || tok === 'not';
+  for (let changed = true, passes = 0; changed && passes < 64; passes++) {
+    changed = false;
+    const next: string[] = [];
+    for (let k = 0; k < t.length; k++) {
+      const prev = next[next.length - 1];
+      if (t[k] === '(' && t[k + 2] === ')' && t[k + 1] !== '(' && t[k + 1] !== ')' && !isCall(prev)) {
+        next.push(t[k + 1]);
+        k += 2;
+        changed = true;
+        continue;
+      }
+      if (t[k] === '(' && !isCall(prev) && loose(prev)) {
+        let depth = 0;
+        let close = -1;
+        let logical = false;
+        for (let x = k; x < t.length; x++) {
+          if (t[x] === '(') depth++;
+          else if (t[x] === ')' && --depth === 0) {
+            close = x;
+            break;
+          } else if (depth === 1 && (t[x] === 'and' || t[x] === 'or')) logical = true;
+        }
+        if (close > k + 1 && !logical && loose(t[close + 1])) {
+          next.push(...t.slice(k + 1, close));
+          k = close;
+          changed = true;
+          continue;
+        }
+      }
+      next.push(t[k]);
+    }
+    t = next;
+    if (t.length >= 2 && t[0] === '(' && t[t.length - 1] === ')') {
+      let depth = 0;
+      let wraps = true;
+      for (let k = 0; k < t.length - 1; k++) {
+        if (t[k] === '(') depth++;
+        else if (t[k] === ')') depth--;
+        if (depth === 0) {
+          wraps = false;
+          break;
+        }
+      }
+      if (wraps) {
+        t = t.slice(1, -1);
+        changed = true;
+      }
+    }
+  }
+  return t.join(' ');
+}
+
+/** Words after which `( x )` is a parenthesised term rather than a call (`NOT (a)`, `= (b)`). */
+const PREDICATE_WORDS = new Set(['and', 'or', 'not', 'is', 'in', 'like', 'ilike', 'between', 'when', 'then', 'else', 'where', 'on']);
 
 /** Removes comment markers (`//`, `///`, `/** … *\/`, leading `*`, `#`, `--`) from raw comment text. */
 export function cleanComment(raw: string): string {

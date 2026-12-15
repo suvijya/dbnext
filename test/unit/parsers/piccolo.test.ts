@@ -84,6 +84,33 @@ describe('piccolo detect', () => {
   });
 });
 
+describe('piccolo auto-migrations', () => {
+  const MIGRATION = `from piccolo.apps.migrations.auto import MigrationManager
+from piccolo.table import Table
+
+
+class Manager(Table, tablename="manager"):
+    pass
+
+
+ID = "2020-12-17T18:44:30"
+
+
+async def forwards():
+    manager = MigrationManager(migration_id=ID, app_name="music")
+    manager.add_table("Manager", tablename="manager")
+    return manager
+`;
+
+  it('are not claimed: their Table stubs may name tables dropped or renamed since', () => {
+    expect(piccoloParser.detect({ path: 'music/piccolo_migrations/2020-12-17T18-44-30.py', text: MIGRATION })).toBe(false);
+    expect(piccoloParser.detect({ path: 'music/piccolo_migrations/helpers.py', text: TABLES })).toBe(false);
+    // MigrationManager anywhere else
+    expect(piccoloParser.detect({ path: 'music/migrations/0001.py', text: MIGRATION })).toBe(false);
+    expect(parse(MIGRATION, 'music/piccolo_migrations/x.py').entities).toEqual([]);
+  });
+});
+
 describe('piccolo parse', () => {
   const r = parse(TABLES);
   const ent = (model: string) => r.entities.find((e) => e.modelName === model)!;

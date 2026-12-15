@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { buildModel } from '../../../src/core/resolve';
 import { atlasParser } from '../../../src/parsers/atlas';
+import { sqlParser } from '../../../src/parsers/sql';
 
 const parse = (text: string, path = 'schema.pg.hcl') => atlasParser.parse({ path, text });
 const names = (cols: { name: string }[]) => cols.map((c) => c.name);
@@ -218,7 +219,8 @@ describe('atlas parse', () => {
   it('reads primary keys, foreign keys (also self and qualified references) and indexes', () => {
     const fks = r.relations.map((x) => [x.from, x.fromColumns, x.to, x.toColumns, x.name, x.onDelete ?? null, x.onUpdate ?? null]);
     expect(fks).toEqual([
-      [{ name: 'users', schema: 'public' }, ['team_id'], { name: 'teams' }, ['id'], 'users_team_fk', 'SET NULL', 'NO ACTION'],
+      // `table.teams`: the referencing table's schema.
+      [{ name: 'users', schema: 'public' }, ['team_id'], { name: 'teams', schema: 'public' }, ['id'], 'users_team_fk', 'SET NULL', 'NO ACTION'],
       [{ name: 'users', schema: 'public' }, ['manager_id'], { name: 'users', schema: 'public' }, ['id'], 'users_manager_fk', 'CASCADE', null],
       [{ name: 'users', schema: 'auth' }, ['public_user_id'], { name: 'users', schema: 'public' }, ['id'], 'public_user', null, null],
     ]);
@@ -232,15 +234,125 @@ describe('atlas parse', () => {
   it('reads MySQL inline enums, auto_increment and generated columns', () => {
     const res = parse(MYSQL, 'db/schema.my.hcl');
     const orders = res.entities[0];
-    expect(orders).toMatchObject({ name: 'orders', schema: 'shop', engine: 'mysql' });
+    expect(orders).toMatchObject({ name: 'orders', engine: 'mysql' });
+    expect(orders.schema).toBeUndefined(); // `schema "shop"` is the database itself
     expect(orders.columns.map((c) => [c.name, c.type, !!c.generated, c.nullable])).toEqual([
       ['id', 'int', true, false],
       ['state', 'enum', false, false],
       ['total', 'decimal(10, 2)', true, false],
     ]);
     expect(orders.columns[1]).toMatchObject({ enumRef: 'orders_state', default: 'new' });
-    expect(res.enums).toEqual([{ name: 'orders_state', schema: 'shop', values: ['new', 'paid', 'shipped'], source: expect.anything() }]);
+    expect(res.enums).toEqual([{ name: 'orders_state', values: ['new', 'paid', 'shipped'], source: expect.anything() }]);
     expect(res.engines?.[0].engine).toBe('mysql');
+  });
+
+  it('leaves tables of a single MySQL schema unqualified (file-name hint or charset / collate), keeps several', () => {
+    // No file-name hint: `charset` on the schema block is a MySQL tell.
+    expect(parse(MYSQL, 'schema.hcl').entities[0].schema).toBeUndefined();
+    expect(parse(MYSQL, 'schema.ma.hcl').entities[0].schema).toBeUndefined();
+    // Not MySQL: the schema is a real qualifier.
+    expect(parse(MYSQL.replace('charset = "utf8mb4"', ''), 'schema.hcl').entities[0].schema).toBe('shop');
+    expect(parse(MYSQL, 'schema.pg.hcl').entities[0].schema).toBe('shop');
+    const two = `${MYSQL}
+schema "billing" {
+  charset = "utf8mb4"
+}
+table "invoices" {
+  schema = schema.billing
+  column "id" {
+    type = int
+  }
+  column "order_id" {
+    type = int
+  }
+  foreign_key "invoice_order" {
+    columns     = [column.order_id]
+    ref_columns = [table.shop.orders.column.id]
+  }
+}
+`;
+    const res = parse(two, 'schema.my.hcl');
+    expect(res.entities.map((e) => [e.name, e.schema])).toEqual([['orders', 'shop'], ['invoices', 'billing']]);
+    expect(res.relations[0].to).toEqual({ name: 'orders', schema: 'shop' });
+    // `table.example.users` in a single-schema MySQL file is unqualified too.
+    const single = `schema "example" {
+  charset = "utf8mb4"
+}
+table "users" {
+  schema = schema.example
+  column "id" {
+    type = int
+  }
+}
+table "posts" {
+  schema = schema.example
+  column "author_id" {
+    type = int
+  }
+  foreign_key "a" {
+    columns     = [column.author_id]
+    ref_columns = [table.example.users.column.id]
+  }
+  foreign_key "b" {
+    columns     = [column.author_id]
+    ref_columns = [table.users.column.id]
+  }
+}
+`;
+    const r1 = parse(single, 'schema.my.hcl');
+    expect(r1.entities.map((e) => e.schema)).toEqual([undefined, undefined]);
+    expect(r1.relations.map((x) => x.to)).toEqual([{ name: 'users' }, { name: 'users' }]);
+  });
+
+  it('resolves an unqualified table reference in the referencing table\'s schema first', () => {
+    const text = `schema "app" {}
+schema "audit" {}
+table "users" {
+  schema = schema.app
+  column "id" {
+    type = int
+  }
+}
+table "users" {
+  schema = schema.audit
+  column "id" {
+    type = int
+  }
+}
+table "events" {
+  schema = schema.audit
+  column "user_id" {
+    type = int
+  }
+  column "account_id" {
+    type = int
+  }
+  foreign_key "user" {
+    columns     = [column.user_id]
+    ref_columns = [table.users.column.id]
+  }
+  foreign_key "account" {
+    columns     = [column.account_id]
+    ref_columns = [table.accounts.column.id]
+  }
+}
+table "posts" {
+  schema = schema.app
+  column "event_id" {
+    type = int
+  }
+  foreign_key "event" {
+    columns     = [column.event_id]
+    ref_columns = [table.events.column.id]
+  }
+}
+`;
+    const res = parse(text, 'schema.pg.hcl');
+    expect(res.relations.map((x) => [x.name, x.to])).toEqual([
+      ['user', { name: 'users', schema: 'audit' }], // two `users`: the one of the same schema
+      ['account', { name: 'accounts', schema: 'audit' }], // defined elsewhere: same schema assumed
+      ['event', { name: 'events', schema: 'audit' }], // the only `events` of the file
+    ]);
   });
 
   it('uses no engine without a file-name hint', () => {
@@ -256,6 +368,85 @@ describe('atlas parse', () => {
 });
 
 describe('atlas end-to-end', () => {
+  const stats = { filesFound: 1, filesRead: 1, filesParsed: 1, durationMs: 1, truncated: false };
+
+  it('merges a single-schema MySQL file with the unqualified tables of its migrations', () => {
+    const hcl = `schema "example" {
+  charset = "utf8mb4"
+  collate = "utf8mb4_0900_ai_ci"
+}
+table "users" {
+  schema = schema.example
+  column "id" {
+    type = int
+  }
+  primary_key {
+    columns = [column.id]
+  }
+}
+table "blog_posts" {
+  schema = schema.example
+  column "id" {
+    type = int
+  }
+  column "author_id" {
+    null = true
+    type = int
+  }
+  primary_key {
+    columns = [column.id]
+  }
+  foreign_key "author_fk" {
+    columns     = [column.author_id]
+    ref_columns = [table.users.column.id]
+  }
+}
+`;
+    const sql = 'CREATE TABLE `users` (`id` int NOT NULL AUTO_INCREMENT, PRIMARY KEY (`id`));\n' +
+      'CREATE TABLE `blog_posts` (`id` int NOT NULL, `author_id` int NULL, PRIMARY KEY (`id`), ' +
+      'CONSTRAINT `author_fk` FOREIGN KEY (`author_id`) REFERENCES `users` (`id`));\n';
+    const model = buildModel({
+      workspaceName: 'atlas',
+      stats,
+      results: [
+        { file: 'schema.my.hcl', kind: 'atlas', result: parse(hcl, 'schema.my.hcl') },
+        { file: 'migrations/1_init.sql', kind: 'sql', result: sqlParser.parse({ path: 'migrations/1_init.sql', text: sql }) },
+      ],
+    });
+    expect(model.entities.map((e) => e.id)).toEqual(['blog_posts', 'users']);
+    expect(model.relations.map((r) => [r.from, r.to])).toEqual([['blog_posts', 'users']]);
+  });
+
+  it('links an unqualified reference to the table of its own schema, not to a same-named one elsewhere', () => {
+    const hcl = `schema "app" {}
+table "users" {
+  schema = schema.app
+  column "id" {
+    type = int
+  }
+}
+table "blog_posts" {
+  schema = schema.app
+  column "author_id" {
+    type = int
+  }
+  foreign_key "author_fk" {
+    columns     = [column.author_id]
+    ref_columns = [table.users.column.id]
+  }
+}
+`;
+    const model = buildModel({
+      workspaceName: 'atlas',
+      stats,
+      results: [
+        { file: 'schema.pg.hcl', kind: 'atlas', result: parse(hcl) },
+        { file: 'migrations/2_other.sql', kind: 'sql', result: sqlParser.parse({ path: 'migrations/2_other.sql', text: 'CREATE TABLE users (id serial PRIMARY KEY, legacy text);' }) },
+      ],
+    });
+    expect(model.relations.map((r) => [r.from, r.to])).toEqual([['app.blog_posts', 'app.users']]);
+  });
+
   it('resolves tables across schemas with their keys and relations', () => {
     const model = buildModel({
       workspaceName: 'atlas',

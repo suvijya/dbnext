@@ -236,6 +236,8 @@ function normalizeType(raw: string): string {
 function readType(cur: Cur): { type: string; isArray: boolean; enumValues?: string[] } {
   cur.ws();
   const start = cur.i;
+  /** A schema-qualified name read as the base type (`app . mood` → `app.mood`). */
+  let qualifiedRaw: { raw: string; end: number } | undefined;
   let baseUp = '';
   const ch = cur.m[cur.i];
   if (ch === '[' || ch === '"' || ch === '`') {
@@ -247,6 +249,16 @@ function readType(cur: Cur): { type: string; isArray: boolean; enumValues?: stri
     const w = cur.word();
     if (!w) return { type: '', isArray: false };
     baseUp = w.up;
+    // Schema-qualified type: `app.order_status`, `app."Order Status"`, `pg_catalog.int4`.
+    if (cur.peek() === '.') {
+      const r = readName(cur.s, start, cur.end);
+      const q = r && r.end > cur.i ? qualified(r.raw) : null;
+      if (r && q) {
+        cur.i = r.end;
+        baseUp = q.name.toUpperCase();
+        qualifiedRaw = { raw: r.raw.replace(/("[^"]*"|`[^`]*`|\[[^\]]*\])|\s*\.\s*/g, (_m, quoted?: string) => quoted ?? '.'), end: r.end };
+      }
+    }
   }
   let isArray = false;
   let enumOpen = -1;
@@ -288,7 +300,7 @@ function readType(cur: Cur): { type: string; isArray: boolean; enumValues?: stri
     cur.i = save;
     break;
   }
-  const type = normalizeType(cur.s.slice(start, cur.i));
+  const type = normalizeType(qualifiedRaw ? qualifiedRaw.raw + cur.s.slice(qualifiedRaw.end, cur.i) : cur.s.slice(start, cur.i));
   let enumValues: string[] | undefined;
   if (baseUp === 'ENUM' && enumOpen >= 0) {
     enumValues = cur.code
