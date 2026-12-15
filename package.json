@@ -349,6 +349,12 @@
         "title": "Show Schema Problems",
         "category": "DBNext",
         "icon": "$(checklist)"
+      },
+      {
+        "command": "dbnext.generateSeed",
+        "title": "Generate Seed Data…",
+        "category": "DBNext",
+        "icon": "$(beaker)"
       }
     ],
     "mcpServerDefinitionProviders": [
@@ -473,6 +479,11 @@
           "command": "dbnext.findUsages",
           "when": "view == dbnext.schema && viewItem =~ /^(entity|externalEntity)$/",
           "group": "navigation@3"
+        },
+        {
+          "command": "dbnext.generateSeed",
+          "when": "view == dbnext.schema && viewItem == entity",
+          "group": "seed@1"
         }
       ],
       "commandPalette": [

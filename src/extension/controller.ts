@@ -20,6 +20,7 @@ import { toDbml, toPlantUml } from '../core/exportDiagrams';
 import { emptyNotes, serializeNotes, type Notes } from '../core/notes';
 import { introspectToModel } from '../core/introspect';
 import { MapPanel, type MapHost } from './mapPanel';
+import { generateSeedData } from './seedCommand';
 import { Scanner, excludeMatcher, type ScanOutput } from './scanner';
 import { StatusBar } from './statusBar';
 import { SchemaTreeProvider, isSchemaNode, sourceOf, type SchemaNode } from './treeView';
@@ -171,6 +172,7 @@ export class Controller implements MapHost, vscode.Disposable {
       reg('dbnext.copyDiffMarkdown', () => this.copyDiffMarkdown()),
       reg('dbnext.revealEntity', (id?: unknown) => this.revealEntity(id)),
       reg('dbnext.showHistory', () => this.history.show()),
+      reg('dbnext.generateSeed', (arg?: unknown) => generateSeedData(this.model, arg, this.log)),
     ];
   }
 
