@@ -355,6 +355,11 @@
         "title": "Generate Seed Data…",
         "category": "DBNext",
         "icon": "$(beaker)"
+      },
+      {
+        "command": "dbnext.generateCode",
+        "title": "Generate Code from Schema…",
+        "category": "DBNext"
       }
     ],
     "mcpServerDefinitionProviders": [

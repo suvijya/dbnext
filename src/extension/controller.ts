@@ -19,6 +19,7 @@ import { serializeViews, type SavedView } from '../core/views';
 import { toDbml, toPlantUml } from '../core/exportDiagrams';
 import { emptyNotes, serializeNotes, type Notes } from '../core/notes';
 import { introspectToModel } from '../core/introspect';
+import { generateCodeCommand } from './codegen';
 import { MapPanel, type MapHost } from './mapPanel';
 import { generateSeedData } from './seedCommand';
 import { Scanner, excludeMatcher, type ScanOutput } from './scanner';
@@ -173,6 +174,7 @@ export class Controller implements MapHost, vscode.Disposable {
       reg('dbnext.revealEntity', (id?: unknown) => this.revealEntity(id)),
       reg('dbnext.showHistory', () => this.history.show()),
       reg('dbnext.generateSeed', (arg?: unknown) => generateSeedData(this.model, arg, this.log)),
+      reg('dbnext.generateCode', () => this.generateCode()),
     ];
   }
 
@@ -342,6 +344,11 @@ export class Controller implements MapHost, vscode.Disposable {
     await vscode.env.clipboard.writeText(text);
     const n = subset?.length ?? model.entities.length;
     void vscode.window.showInformationMessage(`DBNext: copied ${format === 'dbml' ? 'DBML' : 'PlantUML'} for ${n} ${n === 1 ? 'table' : 'tables'}.`);
+  }
+
+  /** `DBNext: Generate Code from Schema…` (all tables, or the map's visible tables). */
+  async generateCode(entityIds?: string[]): Promise<void> {
+    await generateCodeCommand(this.model, entityIds);
   }
 
   private exportPng(): void {

@@ -88,4 +88,6 @@ export type WebviewMessage =
   /** Opens generated SQL (join path query) in a new untitled `sql` editor. */
   | { type: 'openSql'; sql: string }
   /** Schema history: probe availability, load the history, cancel loading. */
-  | { type: 'history'; request: HistoryRequest };
+  | { type: 'history'; request: HistoryRequest }
+  /** Opens "Generate Code from Schema…" for entityIds (the visible tables), or all tables. */
+  | { type: 'generateCode'; entityIds?: string[] };

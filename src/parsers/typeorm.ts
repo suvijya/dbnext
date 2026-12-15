@@ -157,7 +157,8 @@ function buildColumn(code: Code, file: SourceFile, member: MemberDecl, dec: Deco
       props.generated = true;
       nullable = false;
       const strategy = positionalType ? stringValue(positionalType.text) : undefined;
-      type = strategy === 'uuid' ? 'uuid' : ts.type || 'int';
+      // An explicit `type` option wins over the TS annotation (bigint ids are typed `string` in TS).
+      type = strategy === 'uuid' ? 'uuid' : optStringType(options) || ts.type || 'int';
       readName();
       break;
     }
@@ -311,6 +312,24 @@ function parseRelation(
 
   // ManyToOne / OneToOne owning side.
   if (dec.name === 'OneToOne' && !joinCol && boolValue(options?.get('owner')?.text) !== true) return; // inverse side
+  const composite = joinColumnList(code, joinCol);
+  if (composite) {
+    // `@JoinColumn([{ name, referencedColumnName }, …])`: composite foreign key, columns are declared by @Column.
+    const colNullable = nullable ?? true;
+    out.relations.push({
+      from: { model: entity.model, name: entity.name },
+      fromColumns: composite.map((c) => c.name),
+      to: { model: target },
+      toColumns: composite.every((c) => c.ref) ? composite.map((c) => c.ref!) : [],
+      cardinality: dec.name === 'OneToOne' ? 'one-to-one' : 'many-to-one',
+      kind: 'orm',
+      ...(onDelete ? { onDelete } : {}),
+      ...(onUpdate ? { onUpdate } : {}),
+      optional: colNullable,
+      source: src,
+    });
+    return;
+  }
   const jc = optionsOf(code, joinCol?.open ?? -1);
   const fkName = (jc?.get('name') && stringValue(jc.get('name')!.text)) || `${member.name}Id`;
   const refCol = jc?.get('referencedColumnName') && stringValue(jc.get('referencedColumnName')!.text);
@@ -330,6 +349,23 @@ function parseRelation(
     optional: colNullable,
     source: src,
   });
+}
+
+/** Entries of `@JoinColumn([{ name, referencedColumnName }, …])` (array form only), or undefined. */
+function joinColumnList(code: Code, dec: Decorator | undefined): { name: string; ref?: string }[] | undefined {
+  if (!dec || dec.open < 0) return undefined;
+  const first = code.args(dec.open).positional[0];
+  if (!first?.text.startsWith('[')) return undefined;
+  const out: { name: string; ref?: string }[] = [];
+  for (const item of code.items(first.start)) {
+    if (!item.text.startsWith('{')) continue;
+    const o = code.object(item.start);
+    const name = o.get('name') && stringValue(o.get('name')!.text);
+    if (!name) return undefined;
+    const ref = o.get('referencedColumnName') && stringValue(o.get('referencedColumnName')!.text);
+    out.push(ref ? { name, ref } : { name });
+  }
+  return out.length ? out : undefined;
 }
 
 /** Class-level `@Index` / `@Unique`. */

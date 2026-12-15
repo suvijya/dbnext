@@ -19,6 +19,7 @@ import { MissingBundleError, renderInteractiveHtml } from './html';
 import { runMcp } from './mcp';
 import { runLint } from './lint';
 import { seedCommand } from './seed';
+import { generateCommand } from './generate';
 
 const FORMATS = ['md', 'mermaid', 'dbml', 'plantuml', 'json', 'html'] as const;
 type Format = (typeof FORMATS)[number];
@@ -29,6 +30,7 @@ const USAGE = `Usage: dbnext scan <dir> [--format md|mermaid|dbml|plantuml|json|
        dbnext mcp [dir]    MCP server on stdio for AI coding agents (dbnext mcp --help)
        dbnext lint <dir> [--format text|json|sarif] [--fail-on error|warning|info|never] [--out file]
        dbnext seed <dir> [--rows n] [--seed n] [--dialect d] [--format sql|json] [--out file]  (see dbnext seed --help)
+       dbnext generate <target> <dir> [--out file]   (dbnext generate --help lists targets)
 
   --format, -f  Output format (default: md); html is a self-contained interactive map
   --out, -o     Write to a file instead of stdout
@@ -115,6 +117,7 @@ export function main(argv: string[]): number | Promise<number> {
   if (cmd === 'mcp') return runMcp(args, (root) => scanDirectory(root));
   if (cmd === 'lint') return runLint(args, (root) => scanDirectory(root));
   if (cmd === 'seed') return seedCommand(args, (root) => scanDirectory(root));
+  if (cmd === 'generate') return generateCommand(args, (root) => scanDirectory(root));
   if (cmd !== 'scan') {
     process.stderr.write(`dbnext: unknown command '${cmd}'\n\n${USAGE}`);
     return 1;
