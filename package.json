@@ -1,8 +1,8 @@
 {
   "name": "dbnext",
   "displayName": "DBNext – Database Map & ER Diagram",
-  "description": "Instantly understand any project's database. Auto-detects schemas from SQL, Prisma, TypeORM, Drizzle, Sequelize, Mongoose, Django, SQLAlchemy, Rails, Laravel, GORM, JPA/Hibernate, EF Core, Ecto and more, then draws an interactive ER map.",
-  "version": "0.2.1",
+  "description": "Instantly understand any project's database. Auto-detects schemas from SQL, Prisma, TypeORM, Drizzle, Sequelize, Mongoose, Django, SQLAlchemy, Rails, Laravel, GORM, JPA/Hibernate, EF Core, Ecto, Convex, SwiftData and more, draws an interactive ER map, checks the design and gives Copilot and other AI agents the real schema.",
+  "version": "0.3.0",
   "publisher": "suvijya",
   "license": "MIT",
   "icon": "media/icon.png",
@@ -51,7 +51,11 @@
     "entity framework",
     "ecto",
     "dbml",
-    "mermaid"
+    "mermaid",
+    "convex",
+    "edgedb",
+    "swiftdata",
+    "drift"
   ],
   "activationEvents": [
     "onStartupFinished",
@@ -373,28 +377,29 @@
           {
             "id": "openMap",
             "title": "Open the DB Map",
-            "description": "DBNext scans migrations, SQL, ORM models and more, then draws tables and relations.\n[Open DB Map](command:dbnext.openMap)",
+            "description": "DBNext scans migrations, SQL, ORM models and more, then draws tables and relations. The settings exclude folders, disable sources or turn file watching off.\n[Open DB Map](command:dbnext.openMap)\n[Open DBNext settings](command:workbench.action.openSettings?%5B%22dbnext%22%5D)",
             "media": { "image": "media/screenshot.png", "altText": "DB Map showing tables, relations and the details of the selected table" },
             "completionEvents": ["onCommand:dbnext.openMap"]
           },
           {
             "id": "searchFocus",
-            "title": "Search and focus",
-            "description": "Search for tables and columns in the toolbar, select a table to see its details, and press F to focus on it and its neighbours. Arrow keys move between connected tables.",
+            "title": "Search, focus and query",
+            "description": "Search for tables and columns in the toolbar, select a table to see its details, and press F to focus on it and its neighbours. Press P and click two tables for the join path between them with a ready SQL query, or I to see what deleting a row would cascade to or be blocked by.",
             "media": { "image": "media/screenshot-large.png", "altText": "A 100-table schema focused on one table" }
           },
           {
-            "id": "export",
-            "title": "Export your schema",
-            "description": "Export Markdown docs, or copy Mermaid, DBML or PlantUML from the Export menu.\n[Export Markdown](command:dbnext.exportMarkdown)",
-            "media": { "image": "media/screenshot.png", "altText": "DB Map diagram of a database schema" },
-            "completionEvents": ["onCommand:dbnext.exportMarkdown"]
+            "id": "healthHistory",
+            "title": "Check the schema's health and history",
+            "description": "The Schema Doctor finds design problems such as missing primary keys, unindexed or mistyped foreign keys and money stored as float, in the Problems panel and on the map. The time machine (H in the map) steps through the commits that changed the schema.\n[Show Schema Problems](command:dbnext.showSchemaProblems)\n[Show Schema History](command:dbnext.showHistory)",
+            "media": { "image": "media/screenshot-diff.png", "altText": "Schema diff view: added, removed and changed tables, columns, relations and enums" },
+            "completionEvents": ["onCommand:dbnext.showSchemaProblems", "onCommand:dbnext.showHistory"]
           },
           {
-            "id": "settings",
-            "title": "Tune the settings",
-            "description": "Exclude folders, disable sources or turn file watching on or off.\n[Open DBNext settings](command:workbench.action.openSettings?%5B%22dbnext%22%5D)",
-            "media": { "image": "media/dbnext.svg", "altText": "DBNext logo" }
+            "id": "aiExport",
+            "title": "Share the schema with AI and your team",
+            "description": "Ask @dbnext in Copilot Chat (try /sql), let agent mode use the DBNext tools, or connect Claude Code, Cursor and other agents to the local DBNext MCP server. Export Markdown docs or an interactive HTML page, or generate SQL DDL, ORM code and seed data.\n[Copy MCP Server Config](command:dbnext.copyMcpConfig)\n[Export Interactive HTML](command:dbnext.exportHtml)",
+            "media": { "image": "media/screenshot.png", "altText": "DB Map diagram of a database schema" },
+            "completionEvents": ["onCommand:dbnext.copyMcpConfig", "onCommand:dbnext.exportHtml", "onCommand:dbnext.exportMarkdown"]
           }
         ]
       }
