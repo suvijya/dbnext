@@ -21,7 +21,7 @@ export function activate(context: vscode.ExtensionContext): DbNextApi {
   context.subscriptions.push(controller);
   context.subscriptions.push(...registerEditorFeatures(controller));
   controller.start();
-  context.subscriptions.push(...registerMcpIntegration(context));
+  context.subscriptions.push(...registerMcpIntegration(context, controller.log));
   return {
     get model() {
       return controller.model;

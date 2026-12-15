@@ -681,11 +681,27 @@
       "commandPalette": [
         {
           "command": "dbnext.diffWithLiveDatabase",
-          "when": "config.dbnext.liveDatabase.enabled && !isWeb"
+          "when": "config.dbnext.liveDatabase.enabled && dbnext.nodeHost"
         },
         {
           "command": "dbnext.clearLiveDatabasePassword",
-          "when": "config.dbnext.liveDatabase.enabled && !isWeb"
+          "when": "config.dbnext.liveDatabase.enabled && dbnext.nodeHost"
+        },
+        {
+          "command": "dbnext.compareWithRef",
+          "when": "dbnext.gitAvailable && isWorkspaceTrusted"
+        },
+        {
+          "command": "dbnext.copyDiffMarkdown",
+          "when": "dbnext.hasSchemaDiff || dbnext.gitAvailable && isWorkspaceTrusted"
+        },
+        {
+          "command": "dbnext.generateMigrationSql",
+          "when": "dbnext.hasSchemaDiff || dbnext.gitAvailable && isWorkspaceTrusted"
+        },
+        {
+          "command": "dbnext.copyMcpConfig",
+          "when": "dbnext.nodeHost"
         },
         {
           "command": "dbnext.revealInMap",
@@ -697,7 +713,7 @@
         },
         {
           "command": "dbnext.showHistory",
-          "when": "!isWeb && isWorkspaceTrusted"
+          "when": "dbnext.gitAvailable && isWorkspaceTrusted"
         }
       ]
     },
@@ -810,7 +826,7 @@
           "type": "boolean",
           "default": false,
           "scope": "machine",
-          "description": "Allow DBNext to connect to a database and run read-only catalog queries to compare it with the code-derived model. Desktop only. The password is kept in VS Code SecretStorage, never in settings."
+          "description": "Allow DBNext to connect to a database and run read-only catalog queries to compare it with the code-derived model. Needs desktop VS Code or a remote window (not VS Code in the browser alone). The password is kept in VS Code SecretStorage, never in settings."
         },
         "dbnext.liveDatabase.engine": { "type": "string", "enum": ["postgresql", "mysql"], "default": "postgresql", "scope": "machine", "description": "Database engine (PostgreSQL or MySQL/MariaDB)." },
         "dbnext.liveDatabase.host": { "type": "string", "default": "localhost", "scope": "machine", "description": "Database host." },
@@ -843,6 +859,11 @@
           "minimum": 2,
           "maximum": 200,
           "description": "Number of schema-changing commits shown by \"DBNext: Show Schema History\" (the timeline under the DB Map). Read from the local git history only; nothing is fetched."
+        },
+        "dbnext.mcp.registerInVSCode": {
+          "type": "boolean",
+          "default": false,
+          "markdownDescription": "Also list the DBNext MCP server in VS Code's own MCP servers (**MCP: List Servers**, VS Code 1.101 and later). Off by default: Copilot agent mode already gets DBNext's schema tools (`dbnext_*`) straight from the extension, and they follow your DBNext settings, so listing the server too gives agents two sets of the same tools. Turn this on only if you prefer to use the MCP server inside VS Code. For Claude Code, Cursor and other MCP clients, use **DBNext: Copy MCP Server Config**."
         },
         "dbnext.lint.enabled": {
           "type": "boolean",

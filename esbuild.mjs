@@ -34,6 +34,14 @@ const mcpStub = {
   },
 };
 
+// Git and local processes need a Node extension host (desktop, or a remote window even in a browser): the browser bundle answers "no".
+const hostEnvStub = {
+  name: 'host-env-stub',
+  setup(build) {
+    build.onResolve({ filter: /[\\/]hostEnv$/ }, () => ({ path: new URL('./src/extension/hostEnvWeb.ts', import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1') }));
+  },
+};
+
 const builds = [
   {
     ...shared,
@@ -53,7 +61,7 @@ const builds = [
     target: 'es2022',
     external: ['vscode'],
     mainFields: ['browser', 'module', 'main'],
-    plugins: [liveDbStub, mcpStub],
+    plugins: [liveDbStub, mcpStub, hostEnvStub],
   },
   {
     ...shared,
