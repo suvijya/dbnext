@@ -192,6 +192,18 @@
         "command": "dbnext.showLog",
         "title": "Show Scan Log",
         "category": "DBNext"
+      },
+      {
+        "command": "dbnext.copyMcpConfig",
+        "title": "Copy MCP Server Config",
+        "category": "DBNext",
+        "icon": "$(copy)"
+      }
+    ],
+    "mcpServerDefinitionProviders": [
+      {
+        "id": "dbnext.mcpServers",
+        "label": "DBNext"
       }
     ],
     "viewsContainers": {

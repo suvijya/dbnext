@@ -26,6 +26,14 @@ const liveDbStub = {
   },
 };
 
+// The MCP server integration starts a local Node process: the browser bundle gets a stub that explains why it is unavailable.
+const mcpStub = {
+  name: 'mcp-stub',
+  setup(build) {
+    build.onResolve({ filter: /[\\/]mcpIntegration$/ }, () => ({ path: new URL('./src/extension/mcpIntegrationWeb.ts', import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1') }));
+  },
+};
+
 const builds = [
   {
     ...shared,
@@ -45,7 +53,7 @@ const builds = [
     target: 'es2022',
     external: ['vscode'],
     mainFields: ['browser', 'module', 'main'],
-    plugins: [liveDbStub],
+    plugins: [liveDbStub, mcpStub],
   },
   {
     ...shared,
