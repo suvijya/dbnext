@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { relationActions } from '../../src/core/codegen/common';
 import { diffSchemas } from '../../src/core/diff';
 import { diffToMigration } from '../../src/core/migrationSql';
 import type { SchemaModel } from '../../src/core/model';
@@ -112,7 +113,7 @@ describe('diffToMigration', () => {
   it('wraps scripts in a transaction where the engine allows it', () => {
     expect(live(migrate('postgresql').up)).toMatch(/^ALTER TYPE[^\n]*\nBEGIN;\n[\s\S]*\nCOMMIT;$/);
     expect(live(migrate('sqlserver').up)).toMatch(/^SET XACT_ABORT ON;\nBEGIN TRANSACTION;\n[\s\S]*\nCOMMIT TRANSACTION;$/);
-    expect(live(migrate('sqlite').up)).toMatch(/^PRAGMA foreign_keys = OFF;\nBEGIN TRANSACTION;\n[\s\S]*\nPRAGMA foreign_key_check;\nCOMMIT;\nPRAGMA foreign_keys = ON;$/);
+    expect(live(migrate('sqlite').up)).toMatch(/^PRAGMA foreign_keys = OFF;\nBEGIN TRANSACTION;\n[\s\S]*\nPRAGMA foreign_key_check;\n[\s\S]*RAISE\(ROLLBACK[\s\S]*\nCOMMIT;\nPRAGMA foreign_keys = ON;$/);
     expect(migrate('mysql').up).toContain('-- MySQL commits every DDL statement on its own');
     expect(live(migrate('mysql').up)).not.toMatch(/BEGIN|COMMIT/);
   });
@@ -278,6 +279,12 @@ INSERT INTO old_logs (id, message, level) VALUES (1, 'boot', 1);`);
 
 /** Tables, columns, keys and relations, for comparing two models. */
 function shape(m: SchemaModel) {
+  /** The actions the database applies: Prisma's implicit ones (`Restrict` / `SetNull`, `Cascade` on update) included. */
+  const actions = (r: SchemaModel['relations'][number]) => {
+    const from = m.entities.find((e) => e.id === r.from);
+    const a = relationActions(r, r.fromColumns.some((n) => from?.columns.find((c) => c.name === n)?.nullable));
+    return `${a.onDelete ?? ''}/${a.onUpdate ?? ''}`.toUpperCase();
+  };
   return {
     tables: m.entities
       .filter((e) => e.kind === 'table' && !e.external)
@@ -289,7 +296,7 @@ function shape(m: SchemaModel) {
       .sort((a, b) => a.id.localeCompare(b.id)),
     relations: m.relations
       .filter((r) => r.kind !== 'inferred' && r.cardinality !== 'many-to-many')
-      .map((r) => `${r.from}(${r.fromColumns.join(',')})->${r.to}(${r.toColumns.join(',')}) ${(r.onDelete ?? '').toUpperCase()}`)
+      .map((r) => `${r.from}(${r.fromColumns.join(',')})->${r.to}(${r.toColumns.join(',')}) ${actions(r)}`)
       .sort(),
   };
 }
@@ -370,4 +377,115 @@ ALTER TABLE store ADD CONSTRAINT store_manager_fk FOREIGN KEY (manager_id) REFER
       });
     }
   }
+});
+
+describe('primary key changes', () => {
+  // items gets a surrogate key; notes references the old composite key (now a unique constraint).
+  const KEY_BEFORE = `
+CREATE TABLE cats (id INTEGER PRIMARY KEY AUTOINCREMENT, name VARCHAR(50) NOT NULL);
+CREATE TABLE items (cat_id INTEGER NOT NULL REFERENCES cats(id) ON DELETE CASCADE, pos INTEGER NOT NULL, label VARCHAR(30), PRIMARY KEY (cat_id, pos));
+CREATE TABLE notes (id INTEGER PRIMARY KEY, item_cat INTEGER NOT NULL, item_pos INTEGER NOT NULL, FOREIGN KEY (item_cat, item_pos) REFERENCES items(cat_id, pos));
+`;
+  const KEY_AFTER = KEY_BEFORE.replace(
+    'CREATE TABLE items (cat_id',
+    'CREATE TABLE items (id INTEGER PRIMARY KEY AUTOINCREMENT, cat_id',
+  ).replace('PRIMARY KEY (cat_id, pos));', 'UNIQUE (cat_id, pos));');
+  const a = fromSql(KEY_BEFORE);
+  const b = fromSql(KEY_AFTER);
+  const run = (dialect: (typeof SQL_DIALECTS)[number]) => diffToMigration(diffSchemas(a, b), a, b, { dialect });
+  /** Position of a statement, which must be there. */
+  const at = (sql: string, statement: string) => {
+    const i = sql.indexOf(statement);
+    expect(i, statement).toBeGreaterThanOrEqual(0);
+    return i;
+  };
+
+  it('drops the foreign keys that use the old key first and adds them back after', () => {
+    const { up, warnings } = run('postgresql');
+    expect(at(up, 'ALTER TABLE notes DROP CONSTRAINT notes_item_cat_item_pos_fkey;')).toBeLessThan(at(up, 'ALTER TABLE items DROP CONSTRAINT items_pkey;'));
+    expect(at(up, 'CREATE UNIQUE INDEX items_cat_id_pos_key ON items (cat_id, pos);')).toBeLessThan(
+      at(up, 'ALTER TABLE notes ADD FOREIGN KEY (item_cat, item_pos) REFERENCES items (cat_id, pos);'),
+    );
+    expect(warnings.some((w) => w.includes('uses the primary key of items: it is dropped before the key changes and added back after'))).toBe(true);
+
+    const mssql = run('sqlserver').up;
+    expect(at(mssql, "fk.parent_object_id = OBJECT_ID('notes') AND fk.referenced_object_id = OBJECT_ID('items')")).toBeLessThan(at(mssql, "type = 'PK' AND parent_object_id = OBJECT_ID('items')"));
+    expect(mssql).toContain('ALTER TABLE notes ADD FOREIGN KEY (item_cat, item_pos) REFERENCES items (cat_id, pos);');
+  });
+
+  it('changes a MySQL primary key in one ALTER TABLE with the new AUTO_INCREMENT column and keys', () => {
+    const up = live(run('mysql').up);
+    // Separately, ADD COLUMN … AUTO_INCREMENT fails (error 1075: it must be a key) and DROP PRIMARY KEY
+    // fails while the foreign key on cat_id has no other index (error 1553).
+    expect(up).toContain('ALTER TABLE items\n  DROP PRIMARY KEY,\n  ADD COLUMN id int NOT NULL AUTO_INCREMENT,\n  ADD PRIMARY KEY (id),\n  ADD UNIQUE KEY items_cat_id_pos_key (cat_id, pos);');
+    expect(up).not.toContain('CREATE UNIQUE INDEX items_cat_id_pos_key');
+    expect(at(up, 'ALTER TABLE notes DROP FOREIGN KEY notes_ibfk_1;')).toBeLessThan(at(up, 'DROP PRIMARY KEY'));
+    expect(at(up, 'ADD UNIQUE KEY items_cat_id_pos_key')).toBeLessThan(at(up, 'ALTER TABLE notes ADD FOREIGN KEY (item_cat, item_pos) REFERENCES items (cat_id, pos);'));
+  });
+
+  it.skipIf(!sqlite)('rebuilds the SQLite table and keeps the rows that reference it', () => {
+    const db = new sqlite!.DatabaseSync(':memory:');
+    db.exec('PRAGMA foreign_keys = ON;');
+    db.exec(toDdl(a, { dialect: 'sqlite' }));
+    db.exec("INSERT INTO cats (name) VALUES ('a'); INSERT INTO items (cat_id, pos, label) VALUES (1, 1, 'x'), (1, 2, 'y'); INSERT INTO notes (id, item_cat, item_pos) VALUES (1, 1, 2);");
+    db.exec(run('sqlite').up);
+    expect(db.prepare('SELECT id, cat_id, pos, label FROM items ORDER BY id').all()).toEqual([
+      { id: 1, cat_id: 1, pos: 1, label: 'x' },
+      { id: 2, cat_id: 1, pos: 2, label: 'y' },
+    ]);
+    expect(db.prepare('PRAGMA foreign_key_check').all()).toEqual([]);
+    expect((db.prepare('PRAGMA foreign_key_list(notes)').all() as { table: string }[]).map((f) => f.table)).toEqual(['items', 'items']);
+    db.close();
+  });
+});
+
+describe.skipIf(!sqlite)('SQLite table rebuilds', () => {
+  const open = () => {
+    const db = new sqlite!.DatabaseSync(':memory:');
+    db.exec('PRAGMA foreign_keys = ON;');
+    return db;
+  };
+
+  it('keeps foreign keys to tables outside the workspace', () => {
+    // auth_user is not in the scanned schema (an external table, e.g. from another app).
+    const a = fromSql('CREATE TABLE posts (id INTEGER PRIMARY KEY, author_id INTEGER NOT NULL REFERENCES auth_user(id) ON DELETE CASCADE, title VARCHAR(100) NOT NULL);');
+    const b = fromSql('CREATE TABLE posts (id INTEGER PRIMARY KEY, author_id INTEGER NOT NULL REFERENCES auth_user(id) ON DELETE CASCADE, title VARCHAR(200) NOT NULL);');
+    const { up, warnings } = diffToMigration(diffSchemas(a, b), a, b, { dialect: 'sqlite' });
+    expect(up).toContain('CREATE TABLE new_posts (');
+    expect(up).toContain('FOREIGN KEY (author_id) REFERENCES auth_user (id) ON DELETE CASCADE');
+    expect(warnings.join('\n')).not.toMatch(/cannot recreate/);
+
+    const db = open();
+    db.exec('CREATE TABLE auth_user (id INTEGER PRIMARY KEY);');
+    db.exec('CREATE TABLE posts (id INTEGER PRIMARY KEY, author_id INTEGER NOT NULL REFERENCES auth_user(id) ON DELETE CASCADE, title VARCHAR(100) NOT NULL);');
+    db.exec("INSERT INTO auth_user (id) VALUES (1), (2); INSERT INTO posts (author_id, title) VALUES (1, 'a'), (2, 'b');");
+    db.exec(up);
+    expect(db.prepare('PRAGMA foreign_key_list(posts)').all()).toMatchObject([{ table: 'auth_user', from: 'author_id', to: 'id', on_delete: 'CASCADE' }]);
+    db.exec('DELETE FROM auth_user WHERE id = 1;');
+    expect(db.prepare('SELECT title FROM posts').all()).toEqual([{ title: 'b' }]);
+    db.close();
+  });
+
+  it('rolls the whole migration back when rows break a foreign key', () => {
+    const a = fromSql('CREATE TABLE parent (id INTEGER PRIMARY KEY); CREATE TABLE child (id INTEGER PRIMARY KEY, parent_id INTEGER);');
+    const b = fromSql('CREATE TABLE parent (id INTEGER PRIMARY KEY); CREATE TABLE child (id INTEGER PRIMARY KEY, parent_id INTEGER REFERENCES parent(id));');
+    const { up } = diffToMigration(diffSchemas(a, b), a, b, { dialect: 'sqlite' });
+    const db = open();
+    db.exec(toDdl(a, { dialect: 'sqlite' }));
+    db.exec('INSERT INTO parent (id) VALUES (1); INSERT INTO child (id, parent_id) VALUES (1, 1), (2, 99);');
+    expect(() => db.exec(up)).toThrow(/DBNext migration rolled back: foreign key violations/);
+    // nothing changed: the table has no foreign key yet and keeps its rows
+    expect(db.prepare('PRAGMA foreign_key_list(child)').all()).toEqual([]);
+    expect(db.prepare('SELECT id, parent_id FROM child ORDER BY id').all()).toEqual([
+      { id: 1, parent_id: 1 },
+      { id: 2, parent_id: 99 },
+    ]);
+    expect(db.isTransaction).toBe(false);
+
+    // the same script succeeds once the orphan row is fixed
+    db.exec('PRAGMA foreign_keys = ON; UPDATE child SET parent_id = 1 WHERE id = 2;');
+    db.exec(up);
+    expect(db.prepare('PRAGMA foreign_key_list(child)').all()).toMatchObject([{ table: 'parent', from: 'parent_id' }]);
+    db.close();
+  });
 });

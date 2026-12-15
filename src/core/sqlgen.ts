@@ -15,6 +15,7 @@
  * Pure TypeScript, no Node or VS Code APIs.
  */
 
+import { relationActions } from './codegen/common';
 import { dialectForEngine, identityColumnSql, logicalType, sqlType, type LogicalType, type SqlDialect } from './logicalType';
 import type { Column, Entity, EnumDef, IndexDef, Relation, SchemaModel } from './model';
 import { normalizeSchema } from './resolve';
@@ -76,8 +77,8 @@ const RESERVED: Readonly<Record<SqlDialect, ReadonlySet<string>>> = {
     varying virtual while window write xor year_month zerofill`),
   sqlite: words(`${CORE} abort action add after analyze attach autoincrement before begin cascade commit conflict database
     deferrable deferred detach each escape exclusive explain fail glob if ignore immediate indexed initially instead isnull
-    match notnull plan pragma query raise recursive regexp reindex release rename replace restrict rollback savepoint temp
-    temporary transaction trigger vacuum view virtual window`),
+    match nothing notnull plan pragma query raise recursive regexp reindex release rename replace restrict returning
+    rollback savepoint temp temporary transaction trigger vacuum view virtual window`),
   sqlserver: words(`${CORE} add authorization backup begin break browse bulk cascade checkpoint close clustered coalesce
     compute contains containstable continue convert current current_user cursor database dbcc deallocate declare deny disk
     distributed double dump errlvl escape exec execute exit external file fillfactor freetext freetexttable function goto
@@ -163,6 +164,8 @@ export type DefaultValue =
   | { kind: 'boolean'; value: boolean }
   | { kind: 'now'; part?: 'date' | 'time' }
   | { kind: 'uuid' }
+  /** A list default of an array column (`'{}'`, `'{a,b}'`, `[]`, `list`): written per dialect (PostgreSQL array or JSON). */
+  | { kind: 'array'; items: (string | null)[] }
   /** `nextval(…)`, `autoincrement()`: covered by the identity / auto-increment clause. */
   | { kind: 'sequence' }
   /** SQL written for the target engine itself: passed through unchanged. */
@@ -287,6 +290,10 @@ export function parseDefault(raw: string, t: LogicalType, ctx: DefaultContext): 
   const call = stripCall(key);
 
   if (/^(?:null|none|nil|undefined)$/.test(key)) return { kind: 'none' };
+  if (t.array) {
+    const items = arrayDefaultItems(s, call);
+    if (items) return { kind: 'array', items };
+  }
   if (/^nextval\(/.test(key) || /^(?:autoincrement|identity|serial|increment)$/.test(call)) return { kind: 'sequence' };
   if (NOW.has(call) || NOW.has(key)) return { kind: 'now' };
   if (TODAY.has(call)) return { kind: 'now', part: 'date' };
@@ -337,6 +344,75 @@ export function parseDefault(raw: string, t: LogicalType, ctx: DefaultContext): 
   return { kind: 'unknown', text: raw.trim() };
 }
 
+/**
+ * Elements of a list default: PostgreSQL `'{}'` / `'{a,"b c",NULL}'` / `ARRAY['a']`, JSON `[]` /
+ * `["a", 1]` (Prisma, Rails), `list` / `[]` factories (Django, SQLAlchemy). Undefined when not a list.
+ */
+function arrayDefaultItems(s: string, call: string): (string | null)[] | undefined {
+  if (/^(?:list|array|set|tuple|\[\]|\{\}|array\[\])$/.test(call)) return [];
+  const pg = /^[Ee]?'(\{[\s\S]*\})'$/.exec(s);
+  if (pg) return pgArrayItems(pg[1].replace(/''/g, "'"));
+  if (/^\[[\s\S]*\]$/.test(s)) {
+    try {
+      const parsed: unknown = JSON.parse(s);
+      if (Array.isArray(parsed) && parsed.every((x) => x === null || ['string', 'number', 'boolean'].includes(typeof x))) {
+        return parsed.map((x) => (x === null ? null : String(x)));
+      }
+    } catch {
+      // not JSON
+    }
+    return undefined;
+  }
+  const ctor = /^array\s*\[([\s\S]*)\]$/i.exec(s);
+  if (ctor) {
+    const out: (string | null)[] = [];
+    for (const part of ctor[1].split(',').map((p) => stripCasts(p.trim())).filter(Boolean)) {
+      const q = /^'((?:[^']|'')*)'$/.exec(part);
+      if (q) out.push(q[1].replace(/''/g, "'"));
+      else if (/^[+-]?(?:\d+\.?\d*|\.\d+)$/.test(part) || /^(?:true|false)$/i.test(part)) out.push(part);
+      else if (/^null$/i.test(part)) out.push(null);
+      else return undefined;
+    }
+    return out;
+  }
+  return undefined;
+}
+
+/** Elements of a one-dimensional PostgreSQL array literal (`{a,"b,c",NULL}`); undefined for nested or malformed ones. */
+function pgArrayItems(literal: string): (string | null)[] | undefined {
+  const inner = literal.slice(1, -1).trim();
+  if (!inner) return [];
+  const out: (string | null)[] = [];
+  let i = 0;
+  while (i <= inner.length) {
+    while (inner[i] === ' ') i++;
+    if (inner[i] === '"') {
+      let v = '';
+      for (i++; i < inner.length && inner[i] !== '"'; i++) v += inner[i] === '\\' ? inner[++i] : inner[i];
+      if (inner[i] !== '"') return undefined;
+      out.push(v);
+      i++;
+      while (inner[i] === ' ') i++;
+    } else {
+      const end = inner.indexOf(',', i);
+      const v = (end < 0 ? inner.slice(i) : inner.slice(i, end)).trim();
+      if (/[{}"]/.test(v)) return undefined;
+      out.push(/^null$/i.test(v) ? null : v);
+      i = end < 0 ? inner.length : end;
+    }
+    if (i >= inner.length) break;
+    if (inner[i] !== ',') return undefined;
+    i++;
+  }
+  return out;
+}
+
+/** Element of a PostgreSQL array literal, quoted when needed. */
+function pgArrayElement(v: string | null): string {
+  if (v === null) return 'NULL';
+  return /^[^\s{}",\\]+$/.test(v) && v.toUpperCase() !== 'NULL' ? v : `"${v.replace(/[\\"]/g, '\\$&')}"`;
+}
+
 export interface RenderedDefault {
   /** The expression to write after `DEFAULT`, when there is one. */
   sql?: string;
@@ -358,6 +434,18 @@ export function renderDefault(v: DefaultValue, t: LogicalType, dialect: SqlDiale
   switch (v.kind) {
     case 'none':
       return {};
+    case 'array': {
+      if (!t.array) return { note: 'list default on a column that is not a list' };
+      // PostgreSQL has native arrays; the other dialects store lists as JSON text (sqlType).
+      if (dialect === 'postgresql') return { sql: sqlLiteral(`{${v.items.map(pgArrayElement).join(',')}}`, dialect) };
+      const element = (x: string | null): unknown => {
+        if (x === null) return null;
+        if (NUMBER_KINDS.has(t.kind) && /^[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?$/i.test(x)) return Number(x);
+        if (t.kind === 'boolean' && /^(?:t|true|f|false)$/i.test(x)) return /^t/i.test(x);
+        return x;
+      };
+      return wrap(sqlLiteral(JSON.stringify(v.items.map(element)), dialect));
+    }
     case 'sequence':
       return t.autoIncrement ? {} : { note: 'sequence default not translated' };
     case 'string': {
@@ -498,6 +586,25 @@ export interface CreateTableOptions {
   inlineIndexes?: readonly IndexDef[];
   /** Create the table under another name (SQLite table rebuild). */
   name?: string;
+  /** Foreign keys to tables defined outside the workspace are written by name (see `foreignKeySql`). */
+  externalTargets?: boolean;
+}
+
+const MYSQL_NUMERIC = /^(?:tinyint|smallint|mediumint|int|integer|bigint|decimal|numeric|dec|fixed|float|double|double precision|real)(?:\(\s*\d+\s*(?:,\s*\d+\s*)?\))?(?: (?:unsigned|signed|zerofill))*$/;
+const MYSQL_SIZED = /^(?:tinytext|text|mediumtext|longtext|tinyblob|blob|mediumblob|longblob|year)$|^binary\(\s*\d+\s*\)$|^(?:datetime|timestamp|time)(?:\(\s*[0-6]\s*\))?$/;
+
+/**
+ * The column's own MySQL spelling, for a MySQL column written as MySQL again: sizes and flags the
+ * neutral type does not carry (`mediumtext`, `int unsigned`, `datetime(3)`, `binary(16)`, `year`,
+ * `SET(…)`). Undefined when the spelling is not one of those.
+ */
+export function mysqlNativeType(raw: string, t: LogicalType): string | undefined {
+  const s = raw.trim().replace(/\s+/g, ' ');
+  if (t.kind === 'enum') return t.array && /^set\s*\((?:\s*'(?:[^'\\]|''|\\.)*'\s*,?)+\)$/i.test(s) ? s : undefined;
+  if (t.array) return undefined;
+  const lower = s.toLowerCase();
+  if (MYSQL_NUMERIC.test(lower)) return INTEGER_KINDS.has(t.kind) || NUMBER_KINDS.has(t.kind) ? lower : undefined;
+  return MYSQL_SIZED.test(lower) ? lower : undefined;
 }
 
 /** Writes SQL for one model in one dialect. */
@@ -618,15 +725,24 @@ export class SqlWriter {
       if (raw && this.isNative(e) && /^[A-Za-z][\w ]*(?:\([\w\s,]*\))?(?:\[\])?$/.test(raw)) sql = raw;
       else {
         sql = sqlType(t, d);
-        if (raw) notes.push(`${c.name}: type ${raw} has no ${SQL_DIALECT_LABELS[d]} equivalent, written as ${sql}`);
+        if (raw) notes.push(`${c.name}: type ${raw} has no ${SQL_DIALECT_LABELS[d]} equivalent, written as ${this.keyedType(sql, keyed)}`);
       }
     } else sql = sqlType(t, d);
+    // MySQL to MySQL: keep what the neutral type cannot carry (mediumtext, unsigned, datetime(3), SET…).
+    if (d === 'mysql' && t.kind !== 'unknown' && this.isNative(e)) sql = mysqlNativeType(c.type, t) ?? sql;
 
-    if (keyed && d === 'mysql' && /^(?:tiny|medium|long)?text$|^json$/.test(sql)) sql = 'varchar(255)';
-    else if (keyed && d === 'mysql' && /^(?:tiny|medium|long)?blob$/.test(sql)) sql = 'varbinary(255)';
-    else if (keyed && d === 'sqlserver' && sql === 'nvarchar(max)') sql = 'nvarchar(450)';
-    else if (keyed && d === 'sqlserver' && sql === 'varbinary(max)') sql = 'varbinary(900)';
-    return { sql, type: t, notes };
+    return { sql: this.keyedType(sql, keyed), type: t, notes };
+  }
+
+  /** Key and index columns need a bounded type: MySQL cannot index text/blob, SQL Server caps keys at 900 bytes. */
+  private keyedType(sql: string, keyed: boolean | undefined): string {
+    if (!keyed) return sql;
+    const d = this.dialect;
+    if (d === 'mysql' && /^(?:tiny|medium|long)?text$|^json$/.test(sql)) return 'varchar(255)';
+    if (d === 'mysql' && /^(?:tiny|medium|long)?blob$/.test(sql)) return 'varbinary(255)';
+    if (d === 'sqlserver' && sql === 'nvarchar(max)') return 'nvarchar(450)';
+    if (d === 'sqlserver' && sql === 'varbinary(max)') return 'varbinary(900)';
+    return sql;
   }
 
   /** The auto-increment clause that follows the type (`GENERATED BY DEFAULT AS IDENTITY`, `AUTO_INCREMENT`, `IDENTITY(1,1)`). */
@@ -667,7 +783,9 @@ export class SqlWriter {
     if (!c.nullable || c.primaryKey) parts.push('NOT NULL');
     if (!identity && !(sqliteAuto && options.primaryKey)) {
       const def = this.defaultSql(e, c, t);
-      if (def.sql) parts.push(`DEFAULT ${def.sql}`);
+      // MySQL wants the column's fractional seconds on its current-time default: datetime(3) DEFAULT CURRENT_TIMESTAMP(3).
+      const fsp = d === 'mysql' && def.sql === 'CURRENT_TIMESTAMP' ? /^(?:datetime|timestamp)\((\d)\)$/.exec(type)?.[1] : undefined;
+      if (def.sql) parts.push(`DEFAULT ${fsp ? `CURRENT_TIMESTAMP(${fsp})` : def.sql}`);
       else if (def.note) notes.push(`${c.name}: ${def.note}`);
     }
     if (identity && d === 'mysql') parts.push(identity);
@@ -738,21 +856,30 @@ export class SqlWriter {
    * `[CONSTRAINT name] FOREIGN KEY (…) REFERENCES …`, or the reason it cannot be written: unknown
    * columns, or referenced columns that are not a primary key / unique (every engine rejects those).
    */
-  foreignKeySql(r: Relation): { sql?: string; reason?: string; note?: string } {
+  foreignKeySql(r: Relation, options: { externalTargets?: boolean } = {}): { sql?: string; reason?: string; note?: string } {
     const from = this.entity(r.from);
     const to = this.entity(r.to);
     if (!from || !to) return { reason: 'unknown table' };
     const fromCols = r.fromColumns.map((c) => this.findColumn(from, c));
     if (fromCols.some((c) => !c)) return { reason: `unknown column in ${from.name}(${r.fromColumns.join(', ')})` };
-    const toNames = r.toColumns.length ? r.toColumns : this.primaryKey(to).map((c) => c.name);
-    const toCols = toNames.map((c) => this.findColumn(to, c));
-    if (!toCols.length || toCols.some((c) => !c)) return { reason: `unknown referenced column in ${to.name}` };
-    if (toCols.length !== fromCols.length) return { reason: 'column counts differ' };
-    if (!this.isKey(to, toCols as Column[])) return { reason: `${to.name}(${toNames.join(', ')}) is not a primary key or unique` };
+    let target: string;
+    if (to.external && options.externalTargets) {
+      // A table defined outside the workspace: referenced by name, its keys are not known.
+      const toNames = r.toColumns.length ? r.toColumns : this.primaryKey(to).map((c) => c.name);
+      if (toNames.length && toNames.length !== fromCols.length) return { reason: 'column counts differ' };
+      if (!toNames.length && this.dialect === 'mysql') return { reason: `the referenced columns of ${to.name} are unknown` };
+      target = `${this.table(to)}${toNames.length ? ` (${toNames.map((c) => this.ident(c)).join(', ')})` : ''}`;
+    } else {
+      const toNames = r.toColumns.length ? r.toColumns : this.primaryKey(to).map((c) => c.name);
+      const toCols = toNames.map((c) => this.findColumn(to, c));
+      if (!toCols.length || toCols.some((c) => !c)) return { reason: `unknown referenced column in ${to.name}` };
+      if (toCols.length !== fromCols.length) return { reason: 'column counts differ' };
+      if (!this.isKey(to, toCols as Column[])) return { reason: `${to.name}(${toNames.join(', ')}) is not a primary key or unique` };
+      target = `${this.table(to)} (${toCols.map((c) => this.ident(c!.name)).join(', ')})`;
+    }
     const name = declaredFkName(r);
-    let sql = `${name ? `CONSTRAINT ${this.ident(name)} ` : ''}FOREIGN KEY (${fromCols.map((c) => this.ident(c!.name)).join(', ')}) REFERENCES ${this.table(to)} (${toCols.map((c) => this.ident(c!.name)).join(', ')})`;
-    let onDelete = fkAction(r.onDelete, this.dialect);
-    let onUpdate = fkAction(r.onUpdate, this.dialect);
+    let sql = `${name ? `CONSTRAINT ${this.ident(name)} ` : ''}FOREIGN KEY (${fromCols.map((c) => this.ident(c!.name)).join(', ')}) REFERENCES ${target}`;
+    let { onDelete, onUpdate } = this.fkActions(r);
     let note: string | undefined;
     // SQL Server refuses cascading actions on a self reference (error 1785, "may cause cycles").
     const cascades = (a: string | undefined) => a === 'CASCADE' || a === 'SET NULL' || a === 'SET DEFAULT';
@@ -764,6 +891,21 @@ export class SqlWriter {
     if (onDelete && !(this.dialect === 'mysql' && onDelete === 'SET DEFAULT')) sql += ` ON DELETE ${onDelete}`;
     if (onUpdate && !(this.dialect === 'mysql' && onUpdate === 'SET DEFAULT')) sql += ` ON UPDATE ${onUpdate}`;
     return { sql, note };
+  }
+
+  /**
+   * `ON DELETE` / `ON UPDATE` actions of a foreign key in this dialect, as the database has them: a
+   * Prisma relation without `onDelete` / `onUpdate` gets Prisma's defaults (SET NULL when optional,
+   * else RESTRICT; CASCADE on update), the same rule the code generators follow (`relationActions`).
+   */
+  fkActions(r: Relation): { onDelete?: string; onUpdate?: string } {
+    const from = this.entity(r.from);
+    const optional = !!from && r.fromColumns.some((n) => this.findColumn(from, n)?.nullable);
+    const implicit = relationActions(r, optional);
+    return {
+      onDelete: fkAction(r.onDelete, this.dialect) ?? fkAction(implicit.onDelete, this.dialect),
+      onUpdate: fkAction(r.onUpdate, this.dialect) ?? fkAction(implicit.onUpdate, this.dialect),
+    };
   }
 
   /** The columns are the primary key, a unique column, or a unique index of `e`. */
@@ -807,7 +949,7 @@ export class SqlWriter {
     if (pk.length > 1) lines.push({ sql: `PRIMARY KEY (${pk.map((c) => this.ident(c.name)).join(', ')})`, pre: [] });
     for (const i of options.inlineIndexes ?? []) lines.push({ sql: this.inlineIndexSql(e, i), pre: [] });
     for (const r of options.foreignKeys ?? []) {
-      const fk = this.foreignKeySql(r);
+      const fk = this.foreignKeySql(r, { externalTargets: options.externalTargets });
       if (fk.sql) lines.push({ sql: fk.sql, pre: fk.note ? [`-- ${commentText(fk.note)}`] : [] });
     }
 

@@ -2,8 +2,18 @@ import { describe, expect, it } from 'vitest';
 import { qualifiedName } from '../../src/core/format';
 import type { Column, Entity, EnumDef, Relation, SchemaModel } from '../../src/core/model';
 import { column } from '../../src/core/parser';
-import { generateSeed, quoteIdent, sqlString, type SeedOptions } from '../../src/core/seed';
-import { CYCLES_SQL, modelOf } from './seed-fixtures';
+import {
+  INTERACTIVE_SEED_LIMITS,
+  estimateSeed,
+  generateSeed,
+  maxSeedRowsPerTable,
+  quoteIdent,
+  sqlString,
+  writeSeed,
+  type SeedOptions,
+} from '../../src/core/seed';
+import { CYCLES_SQL, PRISMA, RAILS, modelOf } from './seed-fixtures';
+import { fromSql } from './sqlFixtures';
 
 type Rows = Record<string, Record<string, unknown>[]>;
 
@@ -487,14 +497,14 @@ describe('sqlString / quoteIdent', () => {
   it('quotes identifiers only when needed', () => {
     expect(quoteIdent('users', 'postgresql')).toBe('users');
     expect(quoteIdent('User', 'postgresql')).toBe('"User"');
-    expect(quoteIdent('Users', 'postgresql', true)).toBe('Users');
+    expect(quoteIdent('Users', 'postgresql')).toBe('"Users"');
     expect(quoteIdent('order', 'postgresql')).toBe('"order"');
     expect(quoteIdent('order', 'mysql')).toBe('`order`');
     expect(quoteIdent('order', 'sqlserver')).toBe('[order]');
     expect(quoteIdent('my table', 'sqlite')).toBe('"my table"');
     expect(quoteIdent('we"ird', 'postgresql')).toBe('"we""ird"');
     expect(quoteIdent('a]b', 'sqlserver')).toBe('[a]]b]');
-    expect(quoteIdent('User', 'mysql')).toBe('`User`');
+    expect(quoteIdent('User', 'mysql')).toBe('User');
     expect(quoteIdent('Category', 'mysql')).toBe('Category');
   });
 });
@@ -535,6 +545,149 @@ describe('generateSeed: robustness', () => {
       // Unsatisfiable models (e.g. a NOT NULL cycle through a shared primary key) are reported instead.
       if (!result.warnings.some((w) => /repeat\.$/.test(w))) expectUniqueKeys(m, data);
       if (!result.warnings.some((w) => w.includes('stay empty'))) expectNotNull(m, data);
+    }
+  });
+});
+
+describe('generateSeed: identifiers', () => {
+  const insertLine = (text: string) => text.split('\n').find((l) => l.startsWith('INSERT INTO'))!;
+
+  it('quotes every keyword the DDL generator quotes', () => {
+    const m = fromSql('CREATE TABLE prices (id int PRIMARY KEY, `open` int, `close` int, `rank` int, `lead` int, `condition` int, `long` int, `release` int, `function` int);');
+    expect(insertLine(generateSeed(m, { rows: 1, dialect: 'mysql' }).text)).toBe(
+      'INSERT INTO prices (id, open, close, `rank`, `lead`, `condition`, `long`, `release`, `function`) VALUES',
+    );
+    expect(insertLine(generateSeed(m, { rows: 1, dialect: 'sqlserver' }).text)).toBe('INSERT INTO prices (id, [open], [close], rank, lead, condition, long, release, [function]) VALUES');
+  });
+
+  it('quotes PostgreSQL mixed-case names as the DDL creates them', () => {
+    const m = fromSql('CREATE TABLE "Users" ("Id" serial PRIMARY KEY, "Email" text NOT NULL UNIQUE, "createdAt" timestamp);');
+    const text = generateSeed(m, { rows: 1, dialect: 'postgresql' }).text;
+    expect(insertLine(text)).toBe('INSERT INTO "Users" ("Id", "Email", "createdAt") OVERRIDING SYSTEM VALUE VALUES');
+    expect(text).toContain(`SELECT setval(pg_get_serial_sequence('"Users"', 'Id'), (SELECT MAX("Id") FROM "Users"));`);
+  });
+});
+
+describe('generateSeed: values fit their columns', () => {
+  const json = (sql: string, options: SeedOptions = {}) => {
+    const result = generateSeed(fromSql(sql), { format: 'json', ...options });
+    return { data: JSON.parse(result.text) as Rows, warnings: result.warnings };
+  };
+  const column = (rows: Record<string, unknown>[], name: string) => rows.map((r) => r[name]);
+
+  it('keeps unique integers inside the range of their type', () => {
+    const { data } = json('CREATE TABLE t (id int PRIMARY KEY, s smallint NOT NULL UNIQUE, i int NOT NULL UNIQUE, u int unsigned UNIQUE);', { rows: 1000 });
+    expect(data.t).toHaveLength(1000);
+    for (const [name, lo, hi] of [['s', -32768, 32767], ['i', -2147483648, 2147483647], ['u', 0, 2147483647]] as const) {
+      const values = column(data.t, name).filter((v) => v !== null) as number[];
+      expect(new Set(values).size, name).toBe(values.length);
+      for (const v of values) {
+        expect(Number.isInteger(v), name).toBe(true);
+        expect(v, name).toBeGreaterThanOrEqual(lo);
+        expect(v, name).toBeLessThanOrEqual(hi);
+      }
+    }
+  });
+
+  it('caps a table whose unique column has fewer values than rows asked for, with a note', () => {
+    const { data, warnings } = json('CREATE TABLE t (id int PRIMARY KEY, code tinyint NOT NULL UNIQUE, flag boolean NOT NULL UNIQUE);', { rows: 50, dialect: 'mysql' });
+    expect(data.t).toHaveLength(2);
+    expect(warnings).toContain('t: 2 rows instead of 50: flag (boolean, unique) has only 2 possible values.');
+    const tiny = json('CREATE TABLE t (id int PRIMARY KEY, code tinyint NOT NULL UNIQUE);', { rows: 500, dialect: 'mysql' });
+    expect(tiny.data.t).toHaveLength(128);
+    expect(tiny.warnings).toContain('t: 128 rows instead of 500: code (tinyint, unique) has only 128 possible values.');
+    expect(new Set(column(tiny.data.t, 'code')).size).toBe(128);
+    for (const v of column(tiny.data.t, 'code') as number[]) expect(v >= 0 && v <= 127).toBe(true);
+  });
+
+  it('keeps unique dates, times and decimals valid', () => {
+    const { data } = json('CREATE TABLE t (id int PRIMARY KEY, d date NOT NULL UNIQUE, tm time UNIQUE, price decimal(3,2) NOT NULL UNIQUE);', { rows: 1000 });
+    expect(data.t).toHaveLength(1000);
+    const days = column(data.t, 'd') as string[];
+    expect(new Set(days).size).toBe(1000);
+    for (const d of days) {
+      expect(d).toMatch(/^\d{4}-\d\d-\d\d$/);
+      expect(Number.isNaN(Date.parse(d))).toBe(false);
+      expect(d >= '1900-01-01' && d <= '2099-12-31').toBe(true);
+    }
+    for (const t of column(data.t, 'tm').filter((v) => v !== null) as string[]) expect(t).toMatch(/^([01]\d|2[0-3]):[0-5]\d:[0-5]\d$/);
+    const prices = column(data.t, 'price') as string[];
+    expect(new Set(prices).size).toBe(1000);
+    for (const p of prices) expect(Math.abs(Number(p))).toBeLessThanOrEqual(9.99);
+  });
+
+  it('never cuts an e-mail, URL or host name into a real domain', () => {
+    const reserved = /(?:^|\.)(?:example\.(?:com|org|net)|test|example|invalid)$/;
+    for (let width = 1; width <= 40; width++) {
+      for (const nullable of [true, false]) {
+        const n = nullable ? '' : ' NOT NULL';
+        const { data } = json(`CREATE TABLE contacts (id int PRIMARY KEY, email varchar(${width})${n} UNIQUE, website varchar(${width})${n}, hostname varchar(${width})${n} UNIQUE);`, { rows: 30 });
+        for (const row of data.contacts) {
+          for (const name of ['email', 'website', 'hostname'] as const) {
+            const v = row[name];
+            if (v === null) continue;
+            expect(typeof v === 'string' && v.length <= width, `${name} ${String(v)} in varchar(${width})`).toBe(true);
+            const s = v as string;
+            const host = name === 'email' ? (s.includes('@') ? s.slice(s.lastIndexOf('@') + 1) : undefined) : name === 'website' ? /^[a-z]+:\/\/([^/]*)/.exec(s)?.[1] : s.includes('.') ? s : undefined;
+            if (host !== undefined) expect(host, `${name} ${s} in varchar(${width})`).toMatch(reserved);
+          }
+        }
+      }
+    }
+  });
+
+  it('recognises network columns before e-mail and address ones', () => {
+    const { data } = json(
+      'CREATE TABLE visits (id int PRIMARY KEY, ip_address inet, ipv6 text, mac_address macaddr, device_mac text, email_address text, address_line text, ip_country char(2), website_address text);',
+      { rows: 20 },
+    );
+    for (const name of ['ip_address', 'mac_address', 'email_address', 'address_line', 'ip_country']) expect(data.visits.some((r) => r[name] !== null), name).toBe(true);
+    for (const row of data.visits) {
+      if (row.ip_address !== null) expect(row.ip_address).toMatch(/^(192\.0\.2|198\.51\.100|203\.0\.113)\.\d+$/);
+      if (row.ipv6 !== null) expect(row.ipv6).toMatch(/^2001:db8::[0-9a-f]+$/);
+      if (row.mac_address !== null) expect(row.mac_address).toMatch(/^00:00:5e:00:53:[0-9a-f]{2}$/);
+      if (row.device_mac !== null) expect(row.device_mac).toMatch(/^00:00:5e:00:53:[0-9a-f]{2}$/);
+      if (row.email_address !== null) expect(row.email_address).toMatch(/@example\.(com|org|net)$/);
+      if (row.address_line !== null) expect(row.address_line).toMatch(/^\d+ \w+/);
+      if (row.ip_country !== null) expect(row.ip_country).toMatch(/^[A-Z]{2}$/);
+      if (row.website_address !== null) expect(row.website_address).toMatch(/^https:\/\/example\.com\//);
+    }
+  });
+});
+
+describe('generateSeed: size', () => {
+  const models = [modelOf({ 'db/schema.rb': RAILS }), modelOf({ 'prisma/schema.prisma': PRISMA }), modelOf({ 'db/schema.sql': CYCLES_SQL })];
+
+  it('streams the same text it returns', () => {
+    for (const m of models) {
+      for (const format of ['sql', 'json'] as const) {
+        const lines: string[] = [];
+        const options = { rows: 25, format, seed: 7 };
+        const streamed = writeSeed(m, options, (line) => lines.push(line));
+        const whole = generateSeed(m, options);
+        expect(`${lines.join('\n')}\n`).toBe(whole.text);
+        expect(streamed.tables).toEqual(whole.tables);
+        if (format === 'json') expect(whole.text).toBe(`${JSON.stringify(JSON.parse(whole.text), null, 2)}\n`);
+      }
+    }
+  });
+
+  it('estimates the size before generating, and caps what the editor generates', () => {
+    for (const m of models) {
+      const estimate = estimateSeed(m, { rows: 200 });
+      const result = generateSeed(m, { rows: 200 });
+      expect(estimate.tables).toBe(result.tables.length);
+      expect(estimate.rows).toBeGreaterThanOrEqual(result.tables.reduce((n, t) => n + t.rows, 0));
+      // within a small factor of the real size, erring on the large side
+      expect(estimate.bytes).toBeGreaterThan(result.text.length * 0.7);
+      expect(estimate.bytes).toBeLessThan(result.text.length * 4);
+
+      const max = maxSeedRowsPerTable(m);
+      expect(max).toBeGreaterThan(0);
+      const at = estimateSeed(m, { rows: max });
+      expect(at.rows).toBeLessThanOrEqual(INTERACTIVE_SEED_LIMITS.rows);
+      expect(at.bytes).toBeLessThanOrEqual(INTERACTIVE_SEED_LIMITS.bytes);
+      expect(estimateSeed(m, { rows: max + 1 }).rows > INTERACTIVE_SEED_LIMITS.rows || estimateSeed(m, { rows: max + 1 }).bytes > INTERACTIVE_SEED_LIMITS.bytes).toBe(true);
     }
   });
 });

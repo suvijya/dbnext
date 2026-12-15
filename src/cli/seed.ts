@@ -7,12 +7,12 @@
  * `main` when loaded).
  */
 
-import { mkdirSync, statSync, writeFileSync } from 'node:fs';
+import { closeSync, mkdirSync, openSync, statSync, writeSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { qualifiedName } from '../core/format';
 import type { SqlDialect } from '../core/logicalType';
 import type { SchemaModel } from '../core/model';
-import { MAX_SEED_ROWS, generateSeed, type SeedFormat } from '../core/seed';
+import { MAX_SEED_ROWS, writeSeed, type SeedFormat } from '../core/seed';
 
 const DIALECTS: readonly SqlDialect[] = ['postgresql', 'mysql', 'sqlite', 'sqlserver'];
 const FORMATS: readonly SeedFormat[] = ['sql', 'json'];
@@ -117,19 +117,44 @@ export function seedCommand(argv: string[], scan: (root: string) => SchemaModel)
     if (missing.length) return fail(`unknown table${missing.length === 1 ? '' : 's'}: ${missing.join(', ')}`);
     entityIds = tables.map((t) => lookup.get(t.toLowerCase()) as string);
   }
-  const result = generateSeed(model, { rows, seed, dialect, format, entityIds });
-  for (const w of result.warnings) process.stderr.write(`dbnext: note: ${w}\n`);
-  if (!result.tables.length) return fail(`no tables to seed in '${dir}'`);
+  // Streamed in chunks: large seeds never become one string (V8 caps strings at about 512 MB).
+  const target = out ? resolve(out) : undefined;
+  let fd: number | undefined;
+  let buffer = '';
+  const flush = () => {
+    if (!buffer) return;
+    if (target) {
+      if (fd === undefined) {
+        mkdirSync(dirname(target), { recursive: true });
+        fd = openSync(target, 'w');
+      }
+      writeSync(fd, buffer);
+    } else process.stdout.write(buffer);
+    buffer = '';
+  };
+  let result: ReturnType<typeof writeSeed>;
+  try {
+    result = writeSeed(model, { rows, seed, dialect, format, entityIds }, (line) => {
+      buffer += `${line}\n`;
+      if (buffer.length >= CHUNK) flush();
+    });
+    for (const w of result.warnings) process.stderr.write(`dbnext: note: ${w}\n`);
+    if (!result.tables.length) {
+      buffer = '';
+      return fail(`no tables to seed in '${dir}'`);
+    }
+    flush();
+  } finally {
+    if (fd !== undefined) closeSync(fd);
+  }
 
-  const total = result.tables.reduce((n, t) => n + t.rows, 0);
-  if (out) {
-    const target = resolve(out);
-    mkdirSync(dirname(target), { recursive: true });
-    writeFileSync(target, result.text, 'utf8');
+  if (target) {
+    const total = result.tables.reduce((n, t) => n + t.rows, 0);
     const what = format === 'json' ? 'JSON' : result.dialect;
     process.stderr.write(`dbnext: wrote ${total} rows in ${result.tables.length} tables (${what}, seed ${seed}) to ${out}\n`);
-  } else {
-    process.stdout.write(result.text);
   }
   return 0;
 }
+
+/** Bytes written at a time. */
+const CHUNK = 1 << 20;

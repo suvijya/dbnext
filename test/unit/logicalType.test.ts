@@ -801,7 +801,7 @@ const RENDER: [string, string, string, string, string][] = [
   ['ObjectId', 'char(24)', 'char(24)', 'text', 'char(24)'],
   ['text[]', 'text[]', 'json', 'text', 'nvarchar(max)'],
   ['List<Integer>', 'integer[]', 'json', 'text', 'nvarchar(max)'],
-  ['geometry', 'text', 'text', 'text', 'text'],
+  ['geometry', 'text', 'text', 'text', 'nvarchar(max)'],
 ];
 
 describe('sqlType', () => {

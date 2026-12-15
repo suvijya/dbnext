@@ -7,7 +7,9 @@ import { describe, expect, it } from 'vitest';
 import { logicalType, sqlType } from '../../src/core/logicalType';
 import type { SchemaModel } from '../../src/core/model';
 import { generateSeed, sqlString, type SeedOptions } from '../../src/core/seed';
+import { toDdl } from '../../src/core/sqlgen';
 import { CYCLES_SQL, PRISMA, RAILS, modelOf } from './seed-fixtures';
+import { fromSql } from './sqlFixtures';
 
 type Sqlite = typeof import('node:sqlite');
 const sqlite: Sqlite | undefined = await import('node:sqlite').catch(() => undefined);
@@ -116,5 +118,33 @@ describe.skipIf(!sqlite)('seed data executed in SQLite', () => {
     const { seed } = execute(model, { rows: 450, seed: 99 });
     const total = seed.tables.reduce((n, t) => n + t.rows, 0);
     expect(total).toBeGreaterThan(5000);
+  });
+
+  it('loads into the tables toDdl creates (schema-qualified names, keywords, bounded types)', () => {
+    // SQLite has no schemas: toDdl names the tables app_order and billing_order, and so must the seed.
+    const model = fromSql(`
+CREATE SCHEMA app; CREATE SCHEMA billing;
+CREATE TABLE app."order" (id serial PRIMARY KEY, "returning" boolean NOT NULL, placed date NOT NULL UNIQUE, rank smallint UNIQUE, ip_address inet);
+CREATE TABLE billing."order" (id serial PRIMARY KEY, order_id int NOT NULL REFERENCES app."order" (id), amount numeric(5,2) NOT NULL);
+`);
+    const db = new sqlite!.DatabaseSync(':memory:');
+    db.exec('PRAGMA foreign_keys = ON;');
+    db.exec(toDdl(model, { dialect: 'sqlite' }));
+    const seed = generateSeed(model, { rows: 300, dialect: 'sqlite' });
+    db.exec(seed.text);
+    expect(db.prepare('SELECT COUNT(*) AS n FROM app_order').get()).toEqual({ n: 300 });
+    expect(db.prepare('SELECT COUNT(*) AS n FROM billing_order').get()).toEqual({ n: 300 });
+    expect(db.prepare('PRAGMA foreign_key_check').all()).toEqual([]);
+    const range = db.prepare('SELECT MIN(rank) AS lo, MAX(rank) AS hi, MIN(placed) AS first, MAX(amount) AS top FROM app_order JOIN billing_order ON billing_order.order_id = app_order.id').get() as {
+      lo: number;
+      hi: number;
+      first: string;
+      top: number;
+    };
+    expect(range.lo).toBeGreaterThanOrEqual(-32768);
+    expect(range.hi).toBeLessThanOrEqual(32767);
+    expect(range.first >= '1900-01-01').toBe(true);
+    expect(range.top).toBeLessThanOrEqual(999.99);
+    db.close();
   });
 });

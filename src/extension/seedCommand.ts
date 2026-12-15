@@ -3,13 +3,17 @@
  * generated INSERT script or JSON fixtures (src/core/seed.ts) in an untitled editor. Nothing is
  * written to disk, sent anywhere or executed: the user decides where the text goes. Uses only
  * editor APIs, so it works in the web build and in untrusted workspaces.
+ *
+ * Generation is synchronous and runs in the extension host: the size is estimated from the schema
+ * before anything is generated, and anything beyond INTERACTIVE_SEED_LIMITS (rows in total and
+ * estimated text) is refused with the CLI command, which streams any size to a file.
  */
 
 import * as vscode from 'vscode';
 import { qualifiedName } from '../core/format';
 import { dialectForModel, type SqlDialect } from '../core/logicalType';
 import type { SchemaModel } from '../core/model';
-import { MAX_SEED_ROWS, generateSeed, type SeedFormat } from '../core/seed';
+import { INTERACTIVE_SEED_LIMITS, estimateSeed, generateSeed, maxSeedRowsPerTable, type SeedFormat } from '../core/seed';
 import type { Log } from './log';
 import { isSchemaNode } from './treeView';
 
@@ -31,20 +35,40 @@ function entityIdsOf(arg: unknown, model: SchemaModel): string[] | undefined {
   return valid.length ? valid : undefined;
 }
 
-async function pickRows(): Promise<number | undefined> {
-  const items: (vscode.QuickPickItem & { rows?: number })[] = [
-    { label: '10 rows per table', description: 'quick look', rows: 10 },
-    { label: '100 rows per table', rows: 100 },
-    { label: '1,000 rows per table', description: 'paging and performance checks', rows: 1000 },
-    { label: 'Custom…' },
+/** `node …/dist/cli.js seed …`: the CLI is built from a clone of the DBNext repository (see the README). */
+function cliCommand(model: SchemaModel, rows: number, format: SeedFormat, dialect: SqlDialect, entityIds: string[] | undefined): string {
+  const scope = entityIds ? ` --tables ${entityIds.map((id) => qualifiedName(model.entities.find((e) => e.id === id) ?? { name: id })).join(',')}` : '';
+  return `node path/to/dbnext/dist/cli.js seed . --rows ${rows} --format ${format}${format === 'sql' ? ` --dialect ${dialect}` : ''}${scope} --out seed.${format}`;
+}
+
+/** `1,234` */
+const count = (n: number) => n.toLocaleString('en-US');
+
+async function pickRows(limit: number, tables: number): Promise<number | undefined> {
+  const presets: [number, string?][] = [
+    [10, 'quick look'],
+    [100],
+    [1000, 'paging and performance checks'],
   ];
+  const items: (vscode.QuickPickItem & { rows?: number })[] = presets.map(([rows, what]) => ({
+    label: `${count(rows)} rows per table`,
+    description: rows > limit ? `${count(rows * tables)} rows: too many for VS Code, use the command line` : what,
+    rows,
+  }));
+  items.push({ label: 'Custom…', description: `up to ${count(limit)} per table here` });
   const pick = await vscode.window.showQuickPick(items, { title: 'DBNext: Generate Seed Data (1/3)', placeHolder: 'How many rows per table?' });
   if (!pick) return undefined;
   if (pick.rows) return pick.rows;
   const value = await vscode.window.showInputBox({
     title: 'DBNext: rows per table',
-    value: '50',
-    validateInput: (v) => (/^\d+$/.test(v.trim()) && Number(v) >= 1 && Number(v) <= MAX_SEED_ROWS ? undefined : `Enter a whole number from 1 to ${MAX_SEED_ROWS}.`),
+    value: String(Math.min(50, limit)),
+    validateInput: (v) => {
+      const n = Number(v.trim());
+      if (!/^\d+$/.test(v.trim()) || n < 1) return 'Enter a whole number of rows per table.';
+      return n > limit
+        ? `At most ${count(limit)} rows per table for ${count(tables)} ${tables === 1 ? 'table' : 'tables'} inside VS Code: the command line (node dist/cli.js seed … --out) writes larger seeds to a file.`
+        : undefined;
+    },
   });
   return value === undefined ? undefined : Number(value.trim());
 }
@@ -71,23 +95,45 @@ export async function generateSeedData(model: SchemaModel | undefined, arg: unkn
     return;
   }
   const entityIds = entityIdsOf(arg, model);
-  const rows = await pickRows();
+  const tables = estimateSeed(model, { rows: 1, entityIds }).tables;
+  let rows = await pickRows(maxSeedRowsPerTable(model, { entityIds, format: 'sql' }), tables);
   if (rows === undefined) return;
   const format = await pickFormat();
   if (!format) return;
   const dialect = format === 'sql' ? await pickDialect(model) : dialectForModel(model);
   if (!dialect) return;
 
+  // Refused before generating: a seed too large for the extension host freezes it, or runs it out of memory.
+  const limit = maxSeedRowsPerTable(model, { entityIds, format, dialect });
+  if (rows > limit) {
+    const estimate = estimateSeed(model, { rows, entityIds, format, dialect });
+    const cli = cliCommand(model, rows, format, dialect, entityIds);
+    const smaller = limit > 0 ? `Generate ${count(limit)} per Table` : undefined;
+    const pick = await vscode.window.showWarningMessage(
+      `DBNext: ${count(rows)} rows per table is about ${count(estimate.rows)} rows (${(estimate.bytes / 1024 / 1024).toFixed(1)} MB) for ${count(estimate.tables)} tables, ` +
+        `more than DBNext generates inside VS Code (${count(INTERACTIVE_SEED_LIMITS.rows)} rows). The command line streams any size to a file: ${cli}`,
+      { modal: true },
+      ...(smaller ? [smaller] : []),
+      'Copy CLI Command',
+    );
+    if (pick === 'Copy CLI Command') await vscode.env.clipboard.writeText(cli);
+    if (!smaller || pick !== smaller) return;
+    rows = limit;
+  }
+
   try {
-    const result = generateSeed(model, { rows, format, dialect, entityIds });
+    const options = { rows, format, dialect, entityIds };
+    const result = await vscode.window.withProgress({ location: vscode.ProgressLocation.Notification, title: 'DBNext: generating seed data…' }, async () => {
+      await new Promise((done) => setTimeout(done, 0)); // let the notification show before the synchronous work
+      return generateSeed(model, options);
+    });
     for (const w of result.warnings) log.warn(`Seed data: ${w}`);
     if (!result.tables.length) {
       void vscode.window.showWarningMessage('DBNext: there is no table to seed (views, external tables and, in SQL, document collections are skipped).');
       return;
     }
     const total = result.tables.reduce((n, t) => n + t.rows, 0);
-    const scope = entityIds ? ` --tables ${entityIds.map((id) => qualifiedName(model.entities.find((e) => e.id === id) ?? { name: id })).join(',')}` : '';
-    const cli = `dbnext seed . --rows ${rows} --format ${format}${format === 'sql' ? ` --dialect ${dialect}` : ''}${scope} --out seed.${format}`;
+    const cli = cliCommand(model, rows, format, dialect, entityIds);
     log.info(`Generated seed data: ${total} rows in ${result.tables.length} tables (${format === 'sql' ? dialect : 'JSON'}). CLI equivalent: ${cli}`);
     if (result.text.length > LARGE_BYTES) {
       const mb = (result.text.length / 1024 / 1024).toFixed(1);

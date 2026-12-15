@@ -14,7 +14,7 @@ import {
   sqlLiteral,
   toDdl,
 } from '../../src/core/sqlgen';
-import { SHOP_SQL, fromSql } from './sqlFixtures';
+import { SHOP_SQL, fromPrisma, fromSql } from './sqlFixtures';
 
 function entity(id: string, columns: Column[], extra: Partial<Entity> = {}): Entity {
   return { id, name: extra.name ?? id, kind: 'table', modelNames: [], columns, indexes: [], sources: ['prisma'], files: ['schema.prisma'], ...extra };
@@ -283,6 +283,10 @@ describe('quoteIdent', () => {
     ['a"b', 'postgresql', '"a""b"'],
     ['a`b', 'mysql', '`a``b`'],
     ['a]b', 'sqlserver', '[a]]b]'],
+    ['nothing', 'sqlite', '"nothing"'],
+    ['returning', 'sqlite', '"returning"'],
+    ['rank', 'mysql', '`rank`'],
+    ['close', 'sqlserver', '[close]'],
   ])('%s in %s -> %s', (name, dialect, expected) => {
     expect(quoteIdent(name, dialect)).toBe(expected);
   });
@@ -346,6 +350,18 @@ describe('defaults', () => {
     expect(render('1; DROP TABLE t', 'text', 'postgresql', true)).toBe('note: default 1; DROP TABLE t not translated');
   });
 
+  it.each<[string, string, string[]]>([
+    // PostgreSQL array literal; JSON text elsewhere (arrays are json / text columns there)
+    ["'{}'", 'text[]', ["'{}'", "('[]')", "'[]'", "'[]'"]],
+    ['{}', 'text[]', ["'{}'", "('[]')", "'[]'", "'[]'"]],
+    ['[]', 'String[]', ["'{}'", "('[]')", "'[]'", "'[]'"]],
+    ["'{a,\"b c\"}'", 'text[]', ["'{a,\"b c\"}'", `('["a","b c"]')`, `'["a","b c"]'`, `'["a","b c"]'`]],
+    ['ARRAY[1,2]', 'integer[]', ["'{1,2}'", "('[1,2]')", "'[1,2]'", "'[1,2]'"]],
+    ["'{t,f}'", 'boolean[]', ["'{t,f}'", "('[true,false]')", "'[true,false]'", "'[true,false]'"]],
+  ])('array default %s (%s)', (raw, type, expected) => {
+    expect(SQL_DIALECTS.map((d) => render(raw, type, d))).toEqual(expected);
+  });
+
   it('maps enum member spellings to the value', () => {
     expect(render('Role.ADMIN', 'Role', 'postgresql', false, ['USER', 'ADMIN'])).toBe("'ADMIN'");
     expect(render(':admin', 'Role', 'mysql', false, ['user', 'admin'])).toBe("'admin'");
@@ -392,5 +408,100 @@ describe('helpers', () => {
 
   it('escapes backslashes in MySQL enum values (logicalType fix)', () => {
     expect(sqlType({ kind: 'enum', array: false, autoIncrement: false, raw: '' }, 'mysql', { enumValues: ["a\\b", "it's"] })).toBe("enum('a\\\\b','it''s')");
+  });
+});
+
+describe('toDdl: engine details', () => {
+  const live = (sql: string) =>
+    sql
+      .split('\n')
+      .filter((l) => !l.trimStart().startsWith('--'))
+      .join('\n');
+
+  it('writes the foreign key actions Prisma applies when the schema names none', () => {
+    const m = fromPrisma(`
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+model User {
+  id      Int      @id
+  posts   Post[]
+  profile Profile?
+  notes   Note[]
+}
+model Post {
+  id       Int   @id
+  authorId Int?
+  author   User? @relation(fields: [authorId], references: [id])
+}
+model Note {
+  id     Int  @id
+  userId Int
+  user   User @relation(fields: [userId], references: [id])
+}
+model Profile {
+  id     Int  @id
+  userId Int  @unique
+  user   User @relation(fields: [userId], references: [id], onDelete: Cascade)
+}
+`);
+    const ddl = toDdl(m, { dialect: 'postgresql' });
+    expect(ddl).toContain('FOREIGN KEY ("authorId") REFERENCES "User" (id) ON DELETE SET NULL ON UPDATE CASCADE');
+    expect(ddl).toContain('FOREIGN KEY ("userId") REFERENCES "User" (id) ON DELETE RESTRICT ON UPDATE CASCADE');
+    expect(ddl).toContain('FOREIGN KEY ("userId") REFERENCES "User" (id) ON DELETE CASCADE ON UPDATE CASCADE');
+    // plain SQL keeps the engine default (NO ACTION), written as nothing
+    expect(toDdl(fromSql('CREATE TABLE a (id int PRIMARY KEY); CREATE TABLE b (id int PRIMARY KEY, a_id int REFERENCES a (id));'), { dialect: 'postgresql' })).toContain(
+      'FOREIGN KEY (a_id) REFERENCES a (id)\n',
+    );
+  });
+
+  it('keeps MySQL types the neutral types cannot carry when both sides are MySQL', () => {
+    const m = fromSql(
+      'CREATE TABLE t (id int unsigned NOT NULL AUTO_INCREMENT PRIMARY KEY, body mediumtext, created_at datetime(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3), n tinyint unsigned, price decimal(10,2) unsigned, y year, big bigint unsigned) ENGINE=InnoDB;',
+    );
+    const mysql = toDdl(m, { dialect: 'mysql' });
+    for (const line of [
+      'id int unsigned NOT NULL AUTO_INCREMENT PRIMARY KEY,',
+      'body mediumtext,',
+      'created_at datetime(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),',
+      'n tinyint unsigned,',
+      'price decimal(10,2) unsigned,',
+      'y year,',
+      'big bigint unsigned',
+    ]) {
+      expect(mysql).toContain(line);
+    }
+    // other engines get the portable type
+    const pg = toDdl(m, { dialect: 'postgresql' });
+    expect(pg).toContain('body text,');
+    expect(pg).toContain('big bigint');
+  });
+
+  it('writes types SQL Server has no equivalent for as nvarchar(max), or nvarchar(450) in a key', () => {
+    const ddl = toDdl(fromSql('CREATE TABLE t (id int PRIMARY KEY, shape geometry, code geometry UNIQUE);'), { dialect: 'sqlserver' });
+    expect(live(ddl)).toContain('  shape nvarchar(max),\n  code nvarchar(450) UNIQUE');
+    expect(ddl).toContain('-- code: type geometry has no SQL Server equivalent, written as nvarchar(450)');
+  });
+});
+
+type Sqlite = typeof import('node:sqlite');
+const sqlite = (() => {
+  try {
+    return typeof process.getBuiltinModule === 'function' ? (process.getBuiltinModule('node:sqlite') as Sqlite | undefined) : undefined;
+  } catch {
+    return undefined;
+  }
+})();
+
+describe.skipIf(!sqlite)('toDdl runs on SQLite', () => {
+  it('quotes SQLite keywords and writes array defaults as JSON text', () => {
+    const db = new sqlite!.DatabaseSync(':memory:');
+    db.exec(toDdl(fromSql("CREATE TABLE t (id integer PRIMARY KEY, nothing text, returning text, tags text[] NOT NULL DEFAULT '{}', ids integer[] DEFAULT ARRAY[1,2]);"), { dialect: 'sqlite' }));
+    // unquoted, both are syntax errors in SQLite
+    expect(() => db.exec("INSERT INTO t (id, nothing) VALUES (2, 'a');")).toThrow(/syntax error/);
+    db.exec(`INSERT INTO t (id, "nothing", "returning") VALUES (1, 'a', 'b');`);
+    expect(db.prepare('SELECT "nothing", "returning", tags, ids FROM t').get()).toEqual({ nothing: 'a', returning: 'b', tags: '[]', ids: '[1,2]' });
+    db.close();
   });
 });
