@@ -182,6 +182,7 @@ export const THEME_PALETTES: Readonly<Record<'dark' | 'light', Readonly<Record<s
     '--vscode-dropdown-background': '#313131',
     '--vscode-dropdown-foreground': '#cccccc',
     '--vscode-input-background': '#313131',
+    '--vscode-textCodeBlock-background': '#2b2b2b',
     '--vscode-input-border': '#3c3c3c',
     '--vscode-input-foreground': '#cccccc',
     '--vscode-input-placeholderForeground': '#989898',
@@ -220,6 +221,7 @@ export const THEME_PALETTES: Readonly<Record<'dark' | 'light', Readonly<Record<s
     '--vscode-dropdown-background': '#ffffff',
     '--vscode-dropdown-foreground': '#3b3b3b',
     '--vscode-input-background': '#ffffff',
+    '--vscode-textCodeBlock-background': '#f3f3f3',
     '--vscode-input-border': '#cecece',
     '--vscode-input-foreground': '#3b3b3b',
     '--vscode-input-placeholderForeground': '#767676',
@@ -501,6 +503,7 @@ export const STANDALONE_SHIM = `(function () {
       case 'copyText': copyExport(m.format, m.entityIds); break;
       case 'exportSvg': if (typeof m.svg === 'string') download('dbmap.svg', new Blob([m.svg], { type: 'image/svg+xml' })); break;
       case 'savePng': if (typeof m.data === 'string') download('dbmap.png', base64Blob(m.data, 'image/png')); break;
+      case 'openSql': if (typeof m.sql === 'string') copy(m.sql, 'Copied the SQL query.', 'query.sql'); break;
       default:
         // rescan, exportMarkdown, exportHtml, showLog, copyDiffMarkdown, saveNotes, saveViews, saveLayout:
         // nothing to do without VS Code (their controls are hidden; layout and UI state persist via setState).

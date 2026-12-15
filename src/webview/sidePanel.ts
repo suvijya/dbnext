@@ -32,6 +32,8 @@ export interface SidePanelCallbacks {
 otes is the complete new set. */
   onNotesChange(notes: Notes): void;
   onClose(): void;
+  /** Extra action buttons for the selected entity (e.g. join path / delete impact). */
+  entityActions?(entityId: string): HTMLElement | null;
 }
 
 export class SidePanel {
@@ -80,8 +82,24 @@ export class SidePanel {
     this.model = model;
   }
 
+  /** Content shown instead of the details while a diagram mode (join path, delete impact) owns the panel. */
+  private override: { title: string; content: HTMLElement } | null = null;
+  private lastSelection: string | null = null;
+
+  /** Shows `override` in place of the entity details / overview; null restores them. */
+  setOverride(override: { title: string; content: HTMLElement } | null): void {
+    this.override = override;
+    this.render(this.lastSelection);
+  }
+
   render(selection: string | null): void {
+    this.lastSelection = selection;
     while (this.body.firstChild) this.body.removeChild(this.body.firstChild);
+    if (this.override) {
+      this.titleEl.textContent = this.override.title;
+      this.body.appendChild(this.override.content);
+      return;
+    }
     if (!this.model) {
       this.titleEl.textContent = 'DB Map';
       this.body.appendChild(el('p', { class: 'side-empty', text: 'No schema loaded yet.' }));
@@ -113,6 +131,8 @@ export class SidePanel {
       ...(isUncertain(e.provenance) ? [uncertainBadge(e.provenance!)] : []),
     ]);
     body.appendChild(kindRow);
+    const actions = this.cb.entityActions?.(e.id);
+    if (actions) body.appendChild(actions);
 
     if (e.modelNames.length) body.appendChild(metaLine('Model', e.modelNames.join(', ')));
     if (e.comment) body.appendChild(el('p', { class: 'side-comment', text: e.comment }));

@@ -28,6 +28,7 @@ import { SidePanel } from './sidePanel';
 import { Overlays } from './overlays';
 import { DiffView } from './diffView';
 import { buildSearchItems, matchedEntityIds, search, type SearchItem } from './search';
+import { QueryModes } from './queryModes';
 
 interface Pos {
   x: number;
@@ -66,6 +67,8 @@ class App {
   private readonly toolbar: Toolbar;
   private readonly sidePanel: SidePanel;
   private readonly overlays: Overlays;
+  /** Join path / delete impact modes. */
+  private readonly query: QueryModes;
   private readonly diffView = new DiffView({
     onCopyMarkdown: () => post({ type: 'copyDiffMarkdown' }),
     onClose: () => this.diffView.hide(),
@@ -106,6 +109,7 @@ class App {
       onNotesChange: (notes) => this.onNotesEdited(notes),
       onShowLog: () => post({ type: 'showLog' }),
       onClose: () => this.togglePanel(false),
+      entityActions: (id) => this.query.entityActions(id),
     });
 
     const stage = document.createElement('div');
@@ -129,7 +133,14 @@ class App {
         this.schedulePersist();
       },
       onManualMove: (positions) => this.onManualMove(positions),
+      onNodeClick: (id, ev) => this.query.onNodeClick(id, ev),
     });
+    this.query = new QueryModes(
+      { getModel: () => this.model, getVisibleIds: () => this.visible?.ids, getSelection: () => this.state.selection, openPanel: () => this.togglePanel(true) },
+      this.diagram,
+      this.sidePanel,
+    );
+    this.toolbar.addControl(this.query.toolbarControl);
 
     this.applyPanelVisibility();
     this.bindGlobalKeys();
@@ -282,6 +293,7 @@ class App {
     }
 
     this.reapplySearch();
+    this.query.refresh();
     this.schedulePersist();
   }
 

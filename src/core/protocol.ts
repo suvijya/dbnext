@@ -78,4 +78,6 @@ export type WebviewMessage =
   | { type: 'copyDiffMarkdown' }
   /** Runs `DBNext: Export Interactive HTML…` (a standalone page with this map, see core/htmlExport.ts). */
   | { type: 'exportHtml' }
-  | { type: 'showLog' };
+  | { type: 'showLog' }
+  /** Opens generated SQL (join path query) in a new untitled `sql` editor. */
+  | { type: 'openSql'; sql: string };
