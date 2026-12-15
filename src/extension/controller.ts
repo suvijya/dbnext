@@ -427,7 +427,7 @@ export class Controller implements MapHost, vscode.Disposable {
   }
 
   /** Maps a workspace-relative path from the model back to a URI inside a workspace folder. */
-  private resolveFile(file: string): vscode.Uri | undefined {
+  resolveFile(file: string): vscode.Uri | undefined {
     const known = this.uris.get(file);
     if (known) return known;
     const segments = file.split('/');
