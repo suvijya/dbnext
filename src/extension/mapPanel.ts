@@ -195,6 +195,9 @@ export class MapPanel implements vscode.Disposable {
       case 'showLog':
         this.host.runCommand('dbnext.showLog');
         break;
+      case 'exportHtml':
+        void vscode.commands.executeCommand('dbnext.exportHtml');
+        break;
       case 'copyMermaid': {
         const ids = Array.isArray(m.entityIds) ? m.entityIds.filter((x): x is string => typeof x === 'string') : undefined;
         void this.host.copyMermaid(ids);

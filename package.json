@@ -148,6 +148,12 @@
         "icon": "$(file-media)"
       },
       {
+        "command": "dbnext.exportHtml",
+        "title": "Export Interactive HTML…",
+        "category": "DBNext",
+        "icon": "$(globe)"
+      },
+      {
         "command": "dbnext.selectView",
         "title": "Select Saved View",
         "category": "DBNext",
@@ -271,6 +277,11 @@
           "command": "dbnext.showLog",
           "when": "view == dbnext.schema",
           "group": "export@4"
+        },
+        {
+          "command": "dbnext.exportHtml",
+          "when": "view == dbnext.schema",
+          "group": "export@5"
         }
       ],
       "view/item/context": [
@@ -430,6 +441,11 @@
           "type": "boolean",
           "default": false,
           "description": "Rewrite the Markdown DB map file automatically after every scan (only if it already exists or was exported once)."
+        },
+        "dbnext.export.sourceLinkBase": {
+          "type": "string",
+          "default": "",
+          "markdownDescription": "Repository URL that workspace paths are relative to, for example `https://github.com/org/repo/blob/main`. In pages written by **Export Interactive HTML**, “Go to definition” then opens `<base>/<file>#L<line>`. Leave empty to show the file path instead."
         }
       }
     }

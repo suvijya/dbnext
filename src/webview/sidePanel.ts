@@ -22,6 +22,7 @@ import {
 import { button, el } from './dom';
 import { uiIcon } from './icons';
 import { degrees } from './graphModel';
+import { standalone } from './host';
 
 export interface SidePanelCallbacks {
   onJump(entityId: string): void;
@@ -67,6 +68,8 @@ export class SidePanel {
   }
 
   private noteField(value: string, placeholder: string, label: string, cls: string, onSave: (text: string) => void): HTMLElement {
+    // The standalone HTML page has no host to save to: notes are read-only there (empty ones hidden by its CSS).
+    if (standalone) return el('p', { class: `side-note-text${value ? '' : ' is-empty'}`, text: value || 'No note.' });
     const ta = el('textarea', { class: cls, attrs: { rows: 3, placeholder, maxlength: 2000, 'aria-label': label } });
     ta.value = value;
     ta.addEventListener('change', () => onSave(ta.value));

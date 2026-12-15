@@ -76,4 +76,6 @@ export type WebviewMessage =
   /** Base64 PNG data rasterised from the SVG export. */
   | { type: 'savePng'; data: string }
   | { type: 'copyDiffMarkdown' }
+  /** Runs `DBNext: Export Interactive HTML…` (a standalone page with this map, see core/htmlExport.ts). */
+  | { type: 'exportHtml' }
   | { type: 'showLog' };
