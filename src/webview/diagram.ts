@@ -500,8 +500,15 @@ export class Diagram {
 
   // â”€â”€ SVG export â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
-  buildExportSvg(): string {
-    const bounds = this.contentBounds();
+  /**
+   * A standalone SVG document of the diagram, or of `content` instead of what is drawn (a past
+   * commit without its change overlay). Screen-only overlays never go in (see stripScreenOnly).
+   */
+  buildExportSvg(content?: ExportContent): string {
+    const layers = content
+      ? renderLayers(content)
+      : { edges: this.edgesLayer.cloneNode(true) as SVGGElement, nodes: this.nodesLayer.cloneNode(true) as SVGGElement, bounds: this.contentBounds() };
+    const bounds = layers.bounds;
     const pad = 32;
     const b = bounds ?? { x: 0, y: 0, width: 100, height: 100 };
     const x = b.x - pad;
@@ -523,12 +530,9 @@ export class Diagram {
     const background = cssVar('--vscode-editor-background') || '#ffffff';
     out.appendChild(svg('rect', { x: round(x), y: round(y), width: round(width), height: round(height), fill: background }));
 
-    const edgesClone = this.edgesLayer.cloneNode(true) as SVGGElement;
-    const nodesClone = this.nodesLayer.cloneNode(true) as SVGGElement;
-    for (const el of Array.from(edgesClone.querySelectorAll('.edge'))) el.classList.remove('active', 'dim');
-    for (const el of Array.from(nodesClone.querySelectorAll('.node'))) el.classList.remove('selected', 'neighbor', 'dimmed', 'search-match', 'search-current');
-    for (const el of Array.from(nodesClone.querySelectorAll('.card-health'))) el.remove(); // Schema Doctor badges are UI only
-    out.append(edgesClone, nodesClone);
+    stripScreenOnly(layers.edges);
+    stripScreenOnly(layers.nodes);
+    out.append(layers.edges, layers.nodes);
 
     const xml = new XMLSerializer().serializeToString(out);
     return `<?xml version="1.0" encoding="UTF-8" standalone="no"?>\n${xml}`;
@@ -563,6 +567,55 @@ export class Diagram {
     if (!entry || !p) return null;
     const c = rectCenter({ x: p.x, y: p.y, width: entry.metrics.width, height: entry.metrics.height });
     return c;
+  }
+}
+
+/** What to draw in an export instead of the diagram on screen; entities without a position are left out. */
+export interface ExportContent {
+  graph: VisibleGraph;
+  metrics: Map<string, CardMetrics>;
+  positions: Map<string, Pos>;
+  opts: GraphRenderOptions;
+}
+
+/** Fresh card and edge layers for an export (the same drawing as setGraph, without the interactive state). */
+function renderLayers(c: ExportContent): { edges: SVGGElement; nodes: SVGGElement; bounds: Rect | null } {
+  const edges = svg('g', { class: 'edges' });
+  const nodes = svg('g', { class: 'nodes' });
+  const rects: Rect[] = [];
+  for (const e of c.graph.entities) {
+    const m = c.metrics.get(e.id);
+    const p = c.positions.get(e.id);
+    if (!m || !p) continue;
+    const card = createCard(m, c.opts.accentClassOf(e.id), c.opts.notes);
+    card.group.setAttribute('transform', `translate(${p.x} ${p.y})`);
+    nodes.appendChild(card.group);
+    rects.push({ x: p.x, y: p.y, width: m.width, height: m.height });
+  }
+  for (const edge of c.graph.edges) {
+    const fm = c.metrics.get(edge.from);
+    const tm = c.metrics.get(edge.to);
+    const fp = c.positions.get(edge.from);
+    const tp = c.positions.get(edge.to);
+    if (!fm || !tm || !fp || !tp) continue;
+    const view = createEdge(edge, fm, tm, c.opts.nameOf);
+    view.update(fp, tp);
+    edges.appendChild(view.group);
+  }
+  return { edges, nodes, bounds: boundsOf(rects) };
+}
+
+/** Elements drawn only for the screen: Schema Doctor badges, join path / delete impact badges, history badges and column bars. */
+const SCREEN_ONLY_ELEMENTS = '.card-health, .qm-badge, .hist-badge, .hist-col-bar';
+/** Selection, search and hover state; `qm-*` (query modes) and `hist-*` (history) classes are dropped too. */
+const SCREEN_ONLY_CLASSES = new Set(['selected', 'neighbor', 'dimmed', 'search-match', 'search-current', 'active', 'dim']);
+
+/** Removes everything that only makes sense on screen from an exported layer. */
+function stripScreenOnly(layer: SVGGElement): void {
+  for (const el of Array.from(layer.querySelectorAll(SCREEN_ONLY_ELEMENTS))) el.remove();
+  for (const el of Array.from(layer.querySelectorAll('.node, .edge, .row'))) {
+    const drop = Array.from(el.classList).filter((c) => SCREEN_ONLY_CLASSES.has(c) || c.startsWith('qm-') || c.startsWith('hist-'));
+    if (drop.length) el.classList.remove(...drop);
   }
 }
 

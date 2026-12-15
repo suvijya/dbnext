@@ -20,7 +20,7 @@ import { computeLayout, type SizedNode } from './layout';
 import { computeCardMetrics, type CardMetrics } from './cardLayout';
 import { Measurer, readFonts } from './measure';
 import { boundsOf, type Rect } from './geometry';
-import { Diagram } from './diagram';
+import { Diagram, type ExportContent, type GraphRenderOptions } from './diagram';
 import { Toolbar, type ExportKind, type FilterOption } from './toolbar';
 import { svgToPngBase64 } from './png';
 import type { SavedView } from '../core/views';
@@ -32,6 +32,28 @@ import { QueryModes } from './queryModes';
 import { TimeMachine } from './timeline';
 import type { LintFinding } from '../core/lint';
 import { decorateCards } from './health';
+import { RenderGate } from './renderGate';
+
+type ModelMessage = Extract<HostMessage, { type: 'model' }>;
+
+/** The live state kept while a past commit is drawn, restored by "Back to now". */
+interface HistoryStash {
+  model: SchemaModel | null;
+  /** The schema at the commit shown (the drawn model adds the ghosts of what the commit removed). */
+  actual: SchemaModel;
+  positions: UiState['positions'];
+  viewport: UiState['viewport'];
+  selection: string | null;
+  /**
+   * A live model that arrived meanwhile; applied on return. Notes, views and findings that arrive
+   * after it are written into it, so the replay does not bring back older ones.
+   */
+  pending: ModelMessage | null;
+  /** Column mode or direction changed: `positions` must be laid out again before they are used. */
+  layoutStale: boolean;
+  /** The direction changed: the saved viewport shows the old arrangement, fit on return instead. */
+  refit: boolean;
+}
 
 interface Pos {
   x: number;
@@ -67,6 +89,8 @@ class App {
 
   private persistTimer = 0;
   private saveLayoutTimer = 0;
+  /** Large diagrams render a couple of frames late; only the newest render may run (see renderGate.ts). */
+  private readonly renders = new RenderGate((run) => requestAnimationFrame(() => requestAnimationFrame(run)));
 
   private readonly diagram: Diagram;
   private readonly toolbar: Toolbar;
@@ -81,14 +105,7 @@ class App {
   });
   private readonly timeMachine: TimeMachine;
   /** Set while a historical snapshot is drawn: the live state to restore ("Back to now"). */
-  private historyStash: {
-    model: SchemaModel | null;
-    positions: UiState['positions'];
-    viewport: UiState['viewport'];
-    selection: string | null;
-    /** A live model that arrived meanwhile; applied on return. */
-    pending: Extract<HostMessage, { type: 'model' }> | null;
-  } | null = null;
+  private historyStash: HistoryStash | null = null;
 
   constructor(root: HTMLElement) {
     this.state = sanitizeUiState(vscode.getState());
@@ -152,7 +169,13 @@ class App {
       onNodeClick: (id, ev) => this.query.onNodeClick(id, ev),
     });
     this.query = new QueryModes(
-      { getModel: () => this.model, getVisibleIds: () => this.visible?.ids, getSelection: () => this.state.selection, openPanel: () => this.togglePanel(true) },
+      {
+        // While a commit is shown the modes work on its schema, not on the drawn one with the ghosts of removed tables / relations.
+        getModel: () => (this.historyStash ? this.historyStash.actual : this.model),
+        getVisibleIds: () => this.visible?.ids,
+        getSelection: () => this.state.selection,
+        openPanel: () => this.togglePanel(true),
+      },
       this.diagram,
       this.sidePanel,
     );
@@ -174,21 +197,21 @@ class App {
   // ── Messaging ──────────────────────────────────────────────────────────────────────────────────
 
   handleMessage(m: HostMessage): void {
-    if (m.type === 'model' && this.historyStash) {
-      this.historyStash.pending = m; // drawn when the user returns to the live model
+    const stash = this.historyStash;
+    if (stash && m.type === 'model') {
+      stash.pending = m; // drawn when the user returns to the live model
       return;
+    }
+    if (stash?.pending) {
+      // Newer than what the deferred model carries: the replay on return must not bring the old ones back.
+      if (m.type === 'notes') stash.pending = { ...stash.pending, notes: m.notes };
+      else if (m.type === 'views') stash.pending = { ...stash.pending, views: m.views };
+      else if (m.type === 'lint') stash.pending = { ...stash.pending, lint: m.findings };
     }
     if (m.type === 'status') {
       this.overlays.update(m.status, m.message, !!this.model);
     } else if (m.type === 'model') {
-      this.notes = m.notes ?? emptyNotes();
-      this.sidePanel.setNotes(this.notes);
-      this.views = m.views ?? [];
-      if (this.activeView && !this.views.some((v) => v.name === this.activeView)) this.activeView = null;
-      this.toolbar.setViews(this.views, this.activeView);
-      this.lint = m.lint ?? [];
-      this.sidePanel.setFindings(this.lint);
-      this.onModel(m.model, m.layout, m.focus);
+      this.applyModel(m);
     } else if (m.type === 'views') {
       this.setViews(m.views);
     } else if (m.type === 'applyView') {
@@ -207,10 +230,26 @@ class App {
       this.timeMachine.onEvent(m.event);
     } else if (m.type === 'lint') {
       this.lint = m.findings;
-      this.sidePanel.setFindings(this.lint);
-      decorateCards(this.diagram.svgRoot, this.lint);
+      this.sidePanel.setFindings(this.shownFindings());
+      decorateCards(this.diagram.svgRoot, this.shownFindings());
       if (this.model && !this.sidePanel.isEditing()) this.sidePanel.render(this.state.selection);
     }
+  }
+
+  private applyModel(m: ModelMessage, fit = false): void {
+    this.notes = m.notes ?? emptyNotes();
+    this.sidePanel.setNotes(this.notes);
+    this.views = m.views ?? [];
+    if (this.activeView && !this.views.some((v) => v.name === this.activeView)) this.activeView = null;
+    this.toolbar.setViews(this.views, this.activeView);
+    this.lint = m.lint ?? [];
+    this.sidePanel.setFindings(this.lint);
+    this.onModel(m.model, m.layout, m.focus, fit);
+  }
+
+  /** Schema Doctor findings describe the live schema: none are shown on a past commit. */
+  private shownFindings(): readonly LintFinding[] {
+    return this.historyStash ? [] : this.lint;
   }
 
   private onNotesEdited(notes: Notes): void {
@@ -229,7 +268,7 @@ class App {
     }, 300);
   }
 
-  private onModel(model: SchemaModel, layout: Layout, focus: string | undefined): void {
+  private onModel(model: SchemaModel, layout: Layout, focus: string | undefined, fit = false): void {
     this.model = model;
     this.applyPanelVisibility();
     this.entitiesById = new Map(model.entities.map((e) => [e.id, e]));
@@ -263,7 +302,7 @@ class App {
       }
     }
 
-    this.rebuild({ reason: 'model' });
+    this.rebuild({ reason: 'model', fit });
     this.overlays.update('ready', undefined, true);
   }
 
@@ -273,35 +312,46 @@ class App {
     if (!this.model || !this.measurer) return;
     const graph = computeVisibleGraph(this.model, this.state.filters, this.state.selection, this.viewIds());
     this.visible = graph;
-
-    const metrics = new Map<string, CardMetrics>();
-    for (const e of graph.entities) {
-      metrics.set(e.id, computeCardMetrics(e, this.state.columnMode, this.state.expanded.includes(e.id), this.measurer));
-    }
+    const metrics = this.cardMetrics(graph);
 
     const existing = this.existingPositions(opts.reason);
     const missing = graph.entities.filter((e) => !existing.has(e.id));
-    const heavy = graph.entities.length > PROGRESS_THRESHOLD && missing.length > 0;
+    const stash = this.historyStash;
+    // While a commit is shown, a new column mode / direction also lays out the stashed live model.
+    const liveCount = stash?.layoutStale ? (stash.model?.entities.length ?? 0) : 0;
+    const heavy = (graph.entities.length > PROGRESS_THRESHOLD && missing.length > 0) || liveCount > PROGRESS_THRESHOLD;
 
+    // Skipped when a newer rebuild started before it ran (RenderGate): a deferred render of a
+    // commit the user already left would otherwise draw over the live map and be saved as it.
     const finish = (): void => {
-      const positions = this.historyStash ? this.timeMachine.place(graph, metrics) : this.placePositions(graph, metrics, existing);
-      this.diagram.setGraph(graph, metrics, positions, {
-        accentClassOf: (id) => this.accentOf(id),
-        nameOf: (id) => this.nameOf(id),
-        notes: this.notes,
-      });
+      if (stash?.layoutStale) this.layoutLiveWhileInHistory(stash);
+      const positions = stash ? this.timeMachine.place(graph, metrics) : this.placePositions(graph, metrics, existing);
+      this.diagram.setGraph(graph, metrics, positions, this.renderOptions());
       this.timeMachine.decorate(this.diagram.svgRoot);
-      decorateCards(this.diagram.svgRoot, this.lint);
+      decorateCards(this.diagram.svgRoot, this.shownFindings());
       this.afterRender(opts);
       this.overlays.setBusy(null);
     };
 
-    if (heavy) {
-      this.overlays.setBusy(`Laying out ${graph.entities.length} tables…`);
-      requestAnimationFrame(() => requestAnimationFrame(finish));
-    } else {
-      finish();
+    if (heavy) this.overlays.setBusy(`Laying out ${Math.max(liveCount, graph.entities.length)} tables…`);
+    this.renders.run(finish, heavy);
+  }
+
+  private cardMetrics(graph: VisibleGraph): Map<string, CardMetrics> {
+    const metrics = new Map<string, CardMetrics>();
+    if (!this.measurer) return metrics;
+    for (const e of graph.entities) {
+      metrics.set(e.id, computeCardMetrics(e, this.state.columnMode, this.state.expanded.includes(e.id), this.measurer));
     }
+    return metrics;
+  }
+
+  private renderOptions(): GraphRenderOptions {
+    return {
+      accentClassOf: (id) => this.accentOf(id),
+      nameOf: (id) => this.nameOf(id),
+      notes: this.notes,
+    };
   }
 
   private afterRender(opts: { reason: string; fit?: boolean }): void {
@@ -486,6 +536,7 @@ class App {
   private setDirection(dir: Direction): void {
     this.state.direction = dir;
     this.toolbar.setDirection(dir);
+    this.liveLayoutChanged(true);
     this.rebuild({ reason: 'layout', fit: true });
     this.schedulePersist();
   }
@@ -494,8 +545,34 @@ class App {
     this.state.columnMode = mode;
     this.state.columnModeChosen = true;
     this.toolbar.setColumnMode(mode);
+    this.liveLayoutChanged(false);
     this.rebuild({ reason: 'layout' });
     this.schedulePersist();
+  }
+
+  /**
+   * Column mode or direction changed while a commit is shown: the stashed live positions were laid
+   * out for other card sizes or another direction. The next render lays the live map out again
+   * (see layoutLiveWhileInHistory), so the commit keeps tables where they will be "now" and "Back
+   * to now" shows the new layout instead of overlapping cards.
+   */
+  private liveLayoutChanged(direction: boolean): void {
+    const stash = this.historyStash;
+    if (!stash) return;
+    stash.layoutStale = true;
+    if (direction) stash.refit = true;
+  }
+
+  /** Lays out the stashed live model with the current settings, as the toolbar change does on the live map. */
+  private layoutLiveWhileInHistory(stash: HistoryStash): void {
+    stash.layoutStale = false;
+    if (!stash.model) return;
+    const graph = computeVisibleGraph(stash.model, this.state.filters, stash.selection, this.viewIds());
+    const metrics = this.cardMetrics(graph);
+    const positions = this.placePositions(graph, metrics, this.existingPositions('layout'));
+    stash.positions = Object.fromEntries(positions);
+    const sizes = new Map([...metrics].map(([id, m]) => [id, { width: m.width, height: m.height }]));
+    this.timeMachine.setLiveLayout(positions, sizes);
   }
 
   private setFilters(filters: Filters): void {
@@ -514,13 +591,34 @@ class App {
   }
 
   private onExport(kind: ExportKind): void {
+    if (kind === 'png') return this.exportPng();
+    if (kind === 'svg') return post({ type: 'exportSvg', svg: this.buildExportSvg() });
+    // The others are built by the extension from the current schema: they would not match a past
+    // commit (the toolbar turns them off meanwhile, see Toolbar.setHistoryView).
+    if (this.historyStash) return;
     if (kind === 'markdown') post({ type: 'exportMarkdown' });
     else if (kind === 'dbml' || kind === 'plantuml') post({ type: 'copyText', format: kind, ...this.visibleSubset() });
-    else if (kind === 'png') this.exportPng();
     else if (kind === 'mermaid') post({ type: 'copyMermaid', ...this.visibleSubset() });
     else if (kind === 'html') post({ type: 'exportHtml' });
     else if (kind === 'code') post({ type: 'generateCode', ...this.visibleSubset() });
-    else post({ type: 'exportSvg', svg: this.diagram.buildExportSvg() });
+  }
+
+  /**
+   * The diagram as an SVG document. While a commit is shown: that commit's schema where it is drawn,
+   * without the ghosts of what it removed and without the change highlighting (screen-only, like
+   * the Schema Doctor and query mode badges).
+   */
+  private buildExportSvg(): string {
+    return this.diagram.buildExportSvg(this.historyExportContent());
+  }
+
+  private historyExportContent(): ExportContent | undefined {
+    const stash = this.historyStash;
+    if (!stash) return undefined;
+    const graph = computeVisibleGraph(stash.actual, this.state.filters, this.state.selection, this.viewIds());
+    const drawn = this.diagram.allPositions();
+    const positions = new Map(graph.entities.filter((e) => drawn[e.id]).map((e) => [e.id, drawn[e.id]]));
+    return { graph, metrics: this.cardMetrics(graph), positions, opts: this.renderOptions() };
   }
 
   /** `copyMermaid` wants entityIds only when a subset is shown; omit when all are visible. */
@@ -530,7 +628,7 @@ class App {
   }
 
   private exportPng(): void {
-    const svg = this.diagram.buildExportSvg();
+    const svg = this.buildExportSvg();
     const size = /<svg[^>]*\swidth="(\d+)"[^>]*\sheight="(\d+)"/.exec(svg);
     const w = size ? Number(size[1]) : 800;
     const h = size ? Number(size[2]) : 600;
@@ -635,13 +733,19 @@ class App {
    */
   private showHistory(model: SchemaModel | null, actual?: SchemaModel): void {
     if (model) {
-      this.historyStash ??= {
+      const stash = (this.historyStash ??= {
         model: this.model,
+        actual: model,
         positions: { ...this.state.positions },
         viewport: this.diagram.getViewport(),
         selection: this.state.selection,
         pending: null,
-      };
+        layoutStale: false,
+        refit: false,
+      });
+      stash.actual = actual ?? model;
+      this.toolbar.setHistoryView(true);
+      this.sidePanel.setFindings([]);
       this.setDisplayModel(model, actual);
       if (this.state.selection && !this.entitiesById.has(this.state.selection)) this.state.selection = null;
       this.rebuild({ reason: 'filters' });
@@ -650,14 +754,18 @@ class App {
     const stash = this.historyStash;
     if (!stash) return;
     this.historyStash = null;
-    this.state.positions = stash.positions;
+    this.toolbar.setHistoryView(false);
+    this.sidePanel.setFindings(this.lint);
+    // Still stale when no render laid the live map out for a new column mode / direction: lay it
+    // out from scratch now (manual positions are kept), as the toolbar change does on the live map.
+    this.state.positions = stash.layoutStale ? {} : stash.positions;
     this.state.selection = stash.selection;
-    if (stash.pending) this.handleMessage(stash.pending);
+    if (stash.pending) this.applyModel(stash.pending, stash.refit);
     else if (stash.model) {
       this.setDisplayModel(stash.model);
-      this.rebuild({ reason: 'filters' });
+      this.rebuild({ reason: stash.layoutStale ? 'layout' : 'filters', fit: stash.refit });
     }
-    if (stash.viewport) {
+    if (stash.viewport && !stash.refit) {
       this.diagram.setViewport(stash.viewport);
       this.state.viewport = stash.viewport;
       this.toolbar.setZoom(stash.viewport.scale);

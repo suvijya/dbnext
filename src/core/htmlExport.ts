@@ -8,8 +8,8 @@
  * plays the extension host: it answers `ready` with the `status` and `model` messages, keeps the UI
  * state in localStorage, opens "Go to definition" as a link to the repository when a source link base
  * is given, copies the Mermaid / DBML / PlantUML text precomputed here, and downloads SVG / PNG
- * exports. Everything that needs VS Code (rescan, scan log, Markdown export, editing notes) is hidden
- * or read-only (the `dbnext-standalone` class on <html>, see src/webview/host.ts).
+ * exports. Everything that needs VS Code (rescan, scan log, Markdown export, editing notes, saving
+ * views) is hidden or read-only (the `dbnext-standalone` class on <html>, see src/webview/host.ts).
  *
  * Copy Mermaid / DBML / PlantUML: the exporters are not part of the webview bundle, so their text is
  * computed at export time for the whole schema and for every saved view. A copy request for exactly
@@ -523,8 +523,11 @@ export const STANDALONE_SHIM = `(function () {
       case 'savePng': if (typeof m.data === 'string') download('dbmap.png', base64Blob(m.data, 'image/png')); break;
       case 'openSql': if (typeof m.sql === 'string') copy(m.sql, 'Copied the SQL query.', 'query.sql'); break;
       default:
-        // rescan, exportMarkdown, exportHtml, showLog, copyDiffMarkdown, saveNotes, saveViews, saveLayout:
-        // nothing to do without VS Code (their controls are hidden; layout and UI state persist via setState).
+        // rescan, exportMarkdown, exportHtml, generateCode, showLog, saveNotes, saveViews: nothing to do
+        // without VS Code; their controls are hidden here (host-only) and notes are read-only.
+        // copyDiffMarkdown, copyDiffMigration, history: the diff view and the timeline only open from VS Code.
+        // saveLayout: not stored. Moved tables keep their place through the UI state (setState), except
+        // the ones the exported layout places: that layout applies again on reload.
         break;
     }
   }

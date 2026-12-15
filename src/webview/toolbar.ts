@@ -54,6 +54,12 @@ export class Toolbar {
   private views: SavedView[] = [];
   private activeView: string | null = null;
   private readonly exportPopover: HTMLElement;
+  /** Export items built from the current schema (see setHistoryView). */
+  private readonly liveOnlyExports: HTMLButtonElement[] = [];
+  private readonly historyNote = el('p', {
+    class: 'tb-menu-note',
+    text: 'Showing a past commit: SVG and PNG export it as drawn. The other exports use the current schema; go back to now for them.',
+  });
 
   private filters: Filters;
   private direction: Direction;
@@ -137,15 +143,17 @@ export class Toolbar {
     this.exportBtn = button({ class: 'tb-btn tb-text', label: 'Export', icon: uiIcon('download'), title: 'Export', attrs: { 'aria-haspopup': 'true', 'aria-expanded': 'false' }, on: { click: () => this.togglePopover('export') } });
     this.exportPopover = el('div', { class: 'tb-popover', attrs: { role: 'menu', 'aria-label': 'Export' } });
     this.exportPopover.hidden = true;
+    this.historyNote.hidden = true;
     this.exportPopover.append(
-      this.menuItem('Export Markdown…', 'file', () => this.pick('markdown'), true),
-      this.menuItem('Copy Mermaid (visible)', 'copy', () => this.pick('mermaid')),
+      this.historyNote,
+      this.menuItem('Export Markdown…', 'file', () => this.pick('markdown'), true, true),
+      this.menuItem('Copy Mermaid (visible)', 'copy', () => this.pick('mermaid'), false, true),
       this.menuItem('Save PNG…', 'download', () => this.pick('png')),
-      this.menuItem('Copy DBML (visible)', 'copy', () => this.pick('dbml')),
-      this.menuItem('Copy PlantUML (visible)', 'copy', () => this.pick('plantuml')),
+      this.menuItem('Copy DBML (visible)', 'copy', () => this.pick('dbml'), false, true),
+      this.menuItem('Copy PlantUML (visible)', 'copy', () => this.pick('plantuml'), false, true),
       this.menuItem('Save SVG…', 'download', () => this.pick('svg')),
-      this.menuItem('Export Interactive HTML…', 'file', () => this.pick('html'), true),
-      this.menuItem('Generate code (visible)…', 'file', () => this.pick('code'), true),
+      this.menuItem('Export Interactive HTML…', 'file', () => this.pick('html'), true, true),
+      this.menuItem('Generate code (visible)…', 'file', () => this.pick('code'), true, true),
     );
     exportGroup.append(this.exportBtn, this.exportPopover);
 
@@ -169,9 +177,26 @@ export class Toolbar {
     return this.direction === 'LR' ? 'Left→Right' : 'Top→Bottom';
   }
 
-  /** `hostOnly`: needs VS Code, hidden in the standalone HTML page (see host.ts). */
-  private menuItem(label: string, iconName: Parameters<typeof uiIcon>[0], onClick: () => void, hostOnly = false): HTMLElement {
-    return button({ class: hostOnly ? 'tb-menu-item host-only' : 'tb-menu-item', label, icon: uiIcon(iconName), attrs: { role: 'menuitem' }, on: { click: onClick } });
+  /**
+   * `hostOnly`: needs VS Code, hidden in the standalone HTML page (see host.ts). `liveOnly`: built
+   * from the current schema, so turned off while a past commit is shown (see setHistoryView).
+   */
+  private menuItem(label: string, iconName: Parameters<typeof uiIcon>[0], onClick: () => void, hostOnly = false, liveOnly = false): HTMLElement {
+    const item = button({ class: hostOnly ? 'tb-menu-item host-only' : 'tb-menu-item', label, icon: uiIcon(iconName), attrs: { role: 'menuitem' }, on: { click: onClick } });
+    if (liveOnly) this.liveOnlyExports.push(item);
+    return item;
+  }
+
+  /**
+   * While a past commit is shown only Save SVG / PNG match the map (they draw that commit); the
+   * other exports are built by the extension from the current schema, so they wait for "Back to now".
+   */
+  setHistoryView(on: boolean): void {
+    this.historyNote.hidden = !on;
+    for (const item of this.liveOnlyExports) {
+      item.disabled = on;
+      item.setAttribute('aria-disabled', String(on));
+    }
   }
 
   private pick(kind: ExportKind): void {
@@ -264,7 +289,8 @@ export class Toolbar {
       const row = el('div', { class: 'view-row' });
       row.append(
         button({ class: 'tb-menu-item', label: `${v.name === this.activeView ? '✓ ' : ''}${v.name} (${v.entities.length})`, attrs: { role: 'menuitem' }, on: { click: () => pickView(v.name) } }),
-        button({ class: 'tb-btn', label: '×', title: `Delete view ${v.name}`, attrs: { 'aria-label': `Delete view ${v.name}` }, on: { click: () => this.cb.onDeleteView(v.name) } }),
+        // Views are saved by the extension (.dbnext/views.json): saving and deleting need VS Code.
+        button({ class: 'tb-btn host-only', label: '×', title: `Delete view ${v.name}`, attrs: { 'aria-label': `Delete view ${v.name}` }, on: { click: () => this.cb.onDeleteView(v.name) } }),
       );
       pop.appendChild(row);
     }
@@ -281,7 +307,7 @@ export class Toolbar {
         save();
       }
     });
-    pop.appendChild(el('div', { class: 'view-save' }, [input, button({ class: 'tb-btn tb-text', label: 'Save view', title: 'Save the visible tables as a named view', on: { click: save } })]));
+    pop.appendChild(el('div', { class: 'view-save host-only' }, [input, button({ class: 'tb-btn tb-text', label: 'Save view', title: 'Save the visible tables as a named view', on: { click: save } })]));
   }
 
   setFilters(filters: Filters): void {

@@ -42,6 +42,8 @@ export function healthSection(findings: readonly LintFinding[], entityId: string
 /**
  * Adds a badge to the cards of tables with warning or error findings (infos are only listed in
  * the side panel, to keep large diagrams calm). Safe to call again: old badges are replaced.
+ * The badge sits on the top-right corner: the top-left one carries the join path / delete impact
+ * badges (modeHighlight.ts).
  */
 export function decorateCards(root: SVGSVGElement, findings: readonly LintFinding[]): void {
   for (const old of Array.from(root.querySelectorAll('.card-health'))) old.remove();
@@ -61,7 +63,9 @@ export function decorateCards(root: SVGSVGElement, findings: readonly LintFindin
     if (!w) continue;
     const text = svgText('!', { class: 'card-health-text', x: 0, y: 0.5, 'text-anchor': 'middle' });
     text.setAttribute('dominant-baseline', 'central');
-    const badge = svg('g', { class: `card-health sev-${w.severity}` }, [
+    const width = Number(card.querySelector('.card-bg')?.getAttribute('width')) || 0;
+    // Just outside the corner, clear of the note marker drawn inside it (cards.ts).
+    const badge = svg('g', { class: `card-health sev-${w.severity}`, transform: `translate(${width + 1} -1)` }, [
       svg('title', {}, [`Schema Doctor: ${plural(w.count, 'problem')} (select the table to see them)`]),
       svg('circle', { class: 'card-health-dot', cx: 0, cy: 0, r: 7 }),
       text,

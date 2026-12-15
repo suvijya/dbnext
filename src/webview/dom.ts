@@ -82,6 +82,14 @@ export function clear(node: Node): void {
   while (node.firstChild) node.removeChild(node.firstChild);
 }
 
+/**
+ * True while the schema diff view or a toolbar popover is open: they own the keyboard, so the
+ * map's single-key shortcuts (P, I, H, Esc for the modes) leave the keys to them.
+ */
+export function keyboardTakenByOverlay(): boolean {
+  return !!document.querySelector('.diff-view:not([hidden]), .tb-popover:not([hidden])');
+}
+
 export function button(options: Omit<ElOptions, 'text'> & { label?: string; icon?: Node } = {}): HTMLButtonElement {
   const b = el('button', { class: options.class, title: options.title, attrs: options.attrs, dataset: options.dataset, on: options.on, type: options.type ?? 'button' });
   if (options.icon) b.appendChild(options.icon);
