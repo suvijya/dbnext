@@ -20,6 +20,7 @@ import {
   Scope,
   skippedTodos,
   sq,
+  takeNames,
   type CodegenOptions,
   type GenColumn,
   type GenEnum,
@@ -69,10 +70,17 @@ export function generateDrizzle(model: SchemaModel, options: CodegenOptions = {}
   const enumVars = new Map<GenEnum, string>();
   if (dialect === 'pg') for (const en of s.enums) enumVars.set(en, scope.take(identifier(`${camelCase(en.name)}Enum`, 'e')));
 
+  // Table variables a Drizzle source declares are allocated before names derived from table names.
+  const varNames = takeNames(
+    scope,
+    s.tables.map((t) => {
+      const fromDrizzle = t.entity.sources.includes('drizzle') ? t.entity.modelNames.find((m) => /^[a-z_$][\w$]*$/i.test(m)) : undefined;
+      return { key: t, base: identifier(fromDrizzle ?? (camelCase(t.name) || t.name), 't'), declared: !!fromDrizzle };
+    }),
+  );
   const infos = new Map<GenTable, TableInfo>();
   for (const t of s.tables) {
-    const fromDrizzle = t.entity.sources.includes('drizzle') ? t.entity.modelNames.find((m) => /^[a-z_$][\w$]*$/i.test(m)) : undefined;
-    const varName = scope.take(identifier(fromDrizzle ?? (camelCase(t.name) || t.name), 't'));
+    const varName = varNames.get(t)!;
     const keys = new Map<string, string>();
     const keyScope = new Scope();
     for (const c of t.columns) keys.set(c.name, keyScope.take(identifier(camelCase(c.name) || c.name, 'c')));
@@ -279,7 +287,7 @@ function pgBuilder(c: GenColumn, use: (fn: string, opts?: string) => string, aut
     case 'uuid':
       return use('uuid');
     case 'json':
-      return /^json$/i.test(t.raw.trim()) ? use('json') : use('jsonb');
+      return c.plainJson ? use('json') : use('jsonb');
     case 'binary':
       return `${customType('bytea', 'Buffer')}(${sq(c.name)})`;
     case 'enum':
@@ -396,7 +404,13 @@ function defaultCall(c: GenColumn, dialect: Dialect, auto: boolean): string {
       return c.type.kind === 'decimal' || c.type.kind === 'string' || c.type.kind === 'text' ? `.default(${sq(d.text)})` : `.default(${d.text})`;
     case 'boolean':
       return c.type.kind === 'boolean' ? `.default(${d.value})` : sqlExpr(String(d.value));
+    case 'json':
+      // Drizzle serialises the default of a json column itself: give it the value, not a string.
+      return `.default(${d.text})`;
+    case 'emptyArray':
+      return '.default([])';
     case 'null':
+    case 'unsupported':
       return '';
     case 'expression':
       return sqlExpr(d.sql);

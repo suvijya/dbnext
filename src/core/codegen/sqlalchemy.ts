@@ -16,11 +16,13 @@ import {
   dq,
   headerLines,
   identifier,
-  modelBaseName,
+  modelNameRequests,
   oneLine,
+  pyDocstring,
   relationStem,
   Scope,
   skippedTodos,
+  takeNames,
   type CodegenOptions,
   type GenColumn,
   type GenForeignKey,
@@ -58,14 +60,16 @@ export function generateSqlAlchemy(model: SchemaModel, options: CodegenOptions =
   const imports = { typing: new Set<string>(), modules: new Set<string>(), postgresql: false };
 
   const infos = new Map<GenTable, ClassInfo>();
+  const assocOnly = (t: GenTable) => {
+    const m = t.joinOf;
+    return !!m && m.aKey.fromColumns.length === 1 && m.bKey.fromColumns.length === 1 && !t.columns.some((c) => c.todos.length);
+  };
+  // Class names the source declares are allocated before names derived from table names.
+  const classNames = takeNames(scope, modelNameRequests(s.tables.filter((t) => !assocOnly(t))));
   for (const t of s.tables) {
     const info: ClassInfo = { table: t, name: '', attrs: new Map(), scope: new Scope(new Set([...PYTHON_RESERVED, ...DECLARATIVE_RESERVED]), (n) => `${n}_`) };
-    const m = t.joinOf;
-    if (m && m.aKey.fromColumns.length === 1 && m.bKey.fromColumns.length === 1 && !t.columns.some((c) => c.todos.length)) {
-      info.assoc = scope.take(identifier(`${snakeCase(t.name) || 'join'}_table`, 't'));
-    } else {
-      info.name = scope.take(modelBaseName(t));
-    }
+    if (assocOnly(t)) info.assoc = scope.take(identifier(`${snakeCase(t.name) || 'join'}_table`, 't'));
+    else info.name = classNames.get(t)!;
     for (const c of t.columns) info.attrs.set(c.name, info.scope.take(identifier(snakeCase(c.name) || c.name, 'c')));
     infos.set(t, info);
   }
@@ -133,7 +137,7 @@ export function generateSqlAlchemy(model: SchemaModel, options: CodegenOptions =
     const lines: string[] = [];
     for (const todo of t.todos) lines.push(`# TODO: ${oneLine(todo)}`);
     lines.push(`class ${info.name}(Base):`);
-    if (t.entity.comment && !t.synthetic) lines.push(`    """${t.entity.comment.replace(/\\/g, '\\\\').replace(/"""/g, '\\"\\"\\"')}"""`, '');
+    if (t.entity.comment && !t.synthetic) lines.push(`    ${pyDocstring(t.entity.comment)}`, '');
     lines.push(`    __tablename__ = ${dq(t.name)}`);
     const args = tableArgs(t, qualifiedTable);
     if (args.length) {
@@ -179,8 +183,10 @@ export function generateSqlAlchemy(model: SchemaModel, options: CodegenOptions =
       for (const [other, field, back, mine, theirs] of sides) {
         const opts = [`secondary=${assoc}`, `back_populates=${dq(back)}`];
         if (m.a === m.b) {
-          opts.push(`primaryjoin=${dq(`${info.name}.${info.attrs.get(mine.toColumns[0])} == ${assoc}.c.${mine.fromColumns[0]}`)}`);
-          opts.push(`secondaryjoin=${dq(`${info.name}.${info.attrs.get(theirs.toColumns[0])} == ${assoc}.c.${theirs.fromColumns[0]}`)}`);
+          // Lambdas, not strings: SQLAlchemy evaluates string joins against the class registry, where
+          // the module-level association Table variable is not visible.
+          opts.push(`primaryjoin=lambda: ${info.name}.${info.attrs.get(mine.toColumns[0])} == ${tableColumn(assoc, mine.fromColumns[0])}`);
+          opts.push(`secondaryjoin=lambda: ${info.name}.${info.attrs.get(theirs.toColumns[0])} == ${tableColumn(assoc, theirs.fromColumns[0])}`);
         }
         rels.push(`    ${field}: Mapped[list[${dq(className(other))}]] = relationship(${opts.join(', ')})`);
       }
@@ -202,6 +208,11 @@ export function generateSqlAlchemy(model: SchemaModel, options: CodegenOptions =
   out.push('from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship', '', '', 'class Base(DeclarativeBase):', '    pass');
   for (const b of blocks) out.push('', '', b);
   return `${out.join('\n')}\n`;
+}
+
+/** `table.c.name`, or `table.c["name"]` when the column name is not a usable attribute. */
+function tableColumn(table: string, column: string): string {
+  return /^[A-Za-z_]\w*$/.test(column) && !PYTHON_RESERVED.has(column) ? `${table}.c.${column}` : `${table}.c[${dq(column)}]`;
 }
 
 function listArg(attrs: string[], cls: string): string {
@@ -261,7 +272,7 @@ function columnLines(
   if (singlePk && integer && !c.autoIncrement) args.push('autoincrement=False');
   if (!singlePk && c.autoIncrement && integer) args.push('autoincrement=True');
   if (c.column.unique && !singlePk) args.push('unique=True');
-  const def = serverDefault(c, imports);
+  const def = serverDefault(c, dialect, imports);
   if (def) args.push(def);
   if (c.column.comment) args.push(`comment=${dq(c.column.comment)}`);
   const notes = c.todos.map(oneLine);
@@ -269,23 +280,36 @@ function columnLines(
   return [notes.length ? `${line}  # TODO: ${notes.join('; ')}` : line];
 }
 
-function serverDefault(c: GenColumn, imports: Imports): string | undefined {
+function serverDefault(c: GenColumn, dialect: string, imports: Imports): string | undefined {
   const d = c.default;
   if (!d) return undefined;
+  const t = c.type;
+  // A string server_default is written as a quoted literal. MySQL only accepts literal defaults of
+  // text / JSON / BLOB columns as an expression in parentheses (`DEFAULT ('{}')`, MySQL 8.0.13+).
+  const literal = (value: string): string =>
+    dialect === 'mysql' && (t.array || t.kind === 'json' || t.kind === 'text' || t.kind === 'binary' || t.kind === 'unknown')
+      ? `server_default=sa.text(${dq(`('${value.replace(/\\/g, '\\\\').replace(/'/g, "''")}')`)})`
+      : `server_default=${dq(value)}`;
   switch (d.kind) {
     case 'now':
       return 'server_default=sa.func.now()';
     case 'uuid':
       if (d.expression) return `server_default=sa.text(${dq(d.expression)})`;
       imports.modules.add('uuid');
-      return 'default=uuid.uuid4';
+      // Generated in Python, as the source does; text columns store the uuid's string form.
+      return t.kind === 'uuid' ? 'default=uuid.uuid4' : 'default=lambda: str(uuid.uuid4())';
     case 'string':
-      return `server_default=${dq(d.value)}`;
+      return literal(d.value);
     case 'number':
       return `server_default=sa.text(${dq(d.text)})`;
     case 'boolean':
       return `server_default=${d.value ? 'sa.true()' : 'sa.false()'}`;
+    case 'json':
+      return literal(d.text);
+    case 'emptyArray':
+      return dialect === 'postgresql' ? `server_default=sa.text(${dq("'{}'")})` : literal('[]');
     case 'null':
+    case 'unsupported':
       return undefined;
     case 'expression':
       return `server_default=sa.text(${dq(d.sql)})`;
@@ -387,7 +411,7 @@ function saType(c: GenColumn, dialect: string, imports: Imports): string {
       case 'uuid':
         return 'sa.Uuid';
       case 'json':
-        if (pg && !/^json$/i.test(t.raw.trim())) {
+        if (pg && !c.plainJson) {
           imports.postgresql = true;
           return 'postgresql.JSONB';
         }

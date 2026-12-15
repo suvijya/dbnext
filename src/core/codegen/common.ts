@@ -14,7 +14,7 @@
  * build and the CLI.
  */
 
-import { logicalType, dialectForEngine, type LogicalType, type SqlDialect } from '../logicalType';
+import { dialectForEngine, logicalType, type LogicalType, type SqlDialect } from '../logicalType';
 import type { Column, EngineId, Entity, EnumDef, Relation, SchemaModel, SourceKind } from '../model';
 import { SOURCE_LABELS } from '../model';
 import { pascalCase, singularize, shortName, snakeCase } from '../naming';
@@ -31,14 +31,25 @@ export interface CodegenOptions {
 export type GenDefault =
   /** Current timestamp (`now()`, `CURRENT_TIMESTAMP`, Prisma `now()`…). */
   | { kind: 'now' }
-  /** Database generated uuid: `expression` is the SQL when the source states one (`gen_random_uuid()`). */
-  | { kind: 'uuid'; expression?: string }
+  /**
+   * Generated uuid. With `expression`: a database function (`gen_random_uuid()`). Without: generated
+   * by the application (Prisma `uuid()`, `uuid.uuid4`, `crypto.randomUUID()`); `guessed` when the
+   * source only says the value is generated (a Prisma `String` id: `uuid()` or `cuid()`).
+   */
+  | { kind: 'uuid'; expression?: string; guessed?: boolean }
+  /** A string literal (the value, unquoted). */
   | { kind: 'string'; value: string }
   | { kind: 'number'; value: number; text: string }
   | { kind: 'boolean'; value: boolean }
+  /** A JSON document of a `json` column (`{}`, `[]`), as compact JSON text. */
+  | { kind: 'json'; text: string }
+  /** An empty list of an array column (`'{}'`, Rails `default: []`, Prisma `@default([])`). */
+  | { kind: 'emptyArray' }
   | { kind: 'null' }
-  /** Any other database expression, as written in the source. */
-  | { kind: 'expression'; sql: string };
+  /** A SQL expression: written in SQL DDL, or explicitly as SQL in an ORM (`dbgenerated("…")`, `sa.text("…")`). */
+  | { kind: 'expression'; sql: string }
+  /** Not translatable (an application function, unrecognised code): a TODO is added to the column. */
+  | { kind: 'unsupported'; text: string; reason: string };
 
 export type ReferentialAction = 'CASCADE' | 'SET NULL' | 'SET DEFAULT' | 'RESTRICT' | 'NO ACTION';
 
@@ -57,6 +68,11 @@ export interface GenColumn {
   /** Set when `type.kind` is `enum` and the enum's values are known. */
   enum?: GenEnum;
   default?: GenDefault;
+  /**
+   * `json` columns: the source declares the textual `json` type (`json`, `sa.JSON`, Rails `t.json`)
+   * rather than `jsonb` / an unspecified JSON type (Prisma `Json` is `jsonb` on PostgreSQL).
+   */
+  plainJson: boolean;
   /** The value is produced by the database (identity / serial / auto-increment). */
   autoIncrement: boolean;
   /** Notes to emit next to the column. */
@@ -354,9 +370,10 @@ function qualified(e: Entity | undefined): string | undefined {
 
 function buildTable(model: SchemaModel, e: Entity, enumOf: (id: string | undefined) => GenEnum | undefined): GenTable {
   const todos: string[] = [];
+  const syntax = defaultSyntax(e);
   const columns: GenColumn[] = e.columns.map((c) => {
     const type = logicalType(c, { model, sources: e.sources, engine: e.engine });
-    const col: GenColumn = { column: c, name: c.name, type, autoIncrement: type.autoIncrement, todos: [] };
+    const col: GenColumn = { column: c, name: c.name, type, plainJson: isPlainJson(type, e.sources), autoIncrement: type.autoIncrement, todos: [] };
     if (type.kind === 'enum') {
       const en = enumOf(type.enumId);
       if (en) col.enum = en;
@@ -365,11 +382,15 @@ function buildTable(model: SchemaModel, e: Entity, enumOf: (id: string | undefin
       col.todos.push(c.type.trim() ? `unknown type "${c.type.trim()}": mapped to text` : 'type not declared in the source: mapped to text');
     }
     if (c.provenance?.derivation === 'implied') col.todos.push('column implied by an ORM association, not declared in the source');
-    const def = normalizeDefault(c, col);
+    const def = normalizeDefault(c, col, syntax);
     if (def) col.default = def;
     if (def?.kind === 'expression' && /^\s*nextval\s*\(/i.test(def.sql)) {
       col.autoIncrement = true;
       delete col.default;
+    }
+    if (def?.kind === 'unsupported') col.todos.push(`default ${oneLine(def.text)} not generated (${def.reason})`);
+    if (def?.kind === 'uuid' && def.guessed) {
+      col.todos.push('Prisma generates this value in the application with uuid() or cuid() (the scan does not record which): generated as a uuid, verify');
     }
     return col;
   });
@@ -486,7 +507,7 @@ function syntheticJoin(r: Relation, a: GenTable, b: GenTable, fks: GenForeignKey
     refs.map((ref, i) => {
       const target = findColumn(t, ref)!;
       const column: Column = { name: names[i], type: target.column.type, nullable: false, primaryKey: true, unique: false };
-      return { column, name: names[i], type: { ...target.type, autoIncrement: false }, autoIncrement: false, todos: [] };
+      return { column, name: names[i], type: { ...target.type, autoIncrement: false }, plainJson: target.plainJson, autoIncrement: false, todos: [] };
     });
   const columns = [...keyColumns(first, firstCols, firstNames), ...keyColumns(second, secondCols, secondNames)];
   entity.columns = columns.map((c) => c.column);
@@ -544,44 +565,132 @@ function syntheticJoin(r: Relation, a: GenTable, b: GenTable, fks: GenForeignKey
 
 const NOW = /^(?:now\s*\(\s*\)|current_timestamp(?:\s*\(\s*\d*\s*\))?|localtimestamp(?:\s*\(\s*\d*\s*\))?|getdate\s*\(\s*\)|sysdatetime\s*\(\s*\)|sysdate|statement_timestamp\s*\(\s*\)|transaction_timestamp\s*\(\s*\)|clock_timestamp\s*\(\s*\)|datetime\s*\(\s*'now'\s*\)|timezone\s*\(\s*'utc'\s*,\s*now\s*\(\s*\)\s*\)|(?:func|sa\.func|db\.func)\.now\s*\(\s*\)|sql`now\(\)`|timezone\.now|datetime\.(?:datetime\.)?(?:now|utcnow))$/i;
 const UUID_EXPR = /^(?:gen_random_uuid|uuid_generate_v[14]|uuid_generate_v1mc|newid|newsequentialid|uuid|uuidv[47])\s*\(\s*\)$/i;
+/** Uuids generated in application code (lower case, spaces and a trailing `()` removed). */
+const APP_UUID = new Set(
+  `uuid4 uuid.uuid4 uuid.uuid1 uuid_v4 uuidv4 uuid.v4 uuid.randomuuid randomuuid crypto.randomuuid datatypes.uuidv4 datatypes.uuidv1
+   sequelize.uuidv4 sequelize.uuidv1 guid.newguid uuid.new_v4 uuid.new uuid.newv4 uuid.newstring`.split(/\s+/),
+);
+/** Other values an ORM generates in the application: no database default and no portable equivalent. */
+const APP_GENERATED = new Set(['cuid', 'cuid2', 'nanoid', 'ulid', 'objectid', 'auto', 'createid']);
+/** SQL keywords that are expressions, not strings, even where an ORM stores defaults without quotes. */
+const SQL_KEYWORDS = /^(?:current_date|current_time|localtime|current_user|session_user|current_schema|current_role)$/i;
+/** Kinds whose ORM defaults may be stored without their quotes (`default: "draft"` → `draft`). */
+const LITERAL_KINDS = new Set(['string', 'text', 'char', 'enum', 'unknown']);
 
-/** Normalises `column.default` (SQL, ORM or language literal) for `col`. */
-export function normalizeDefault(c: Column, col: Pick<GenColumn, 'type' | 'enum'>): GenDefault | undefined {
-  const raw = c.default?.trim();
-  if (raw === undefined || raw === '') {
-    if (c.generated && col.type.kind === 'uuid' && !c.default) return { kind: 'uuid' };
+/**
+ * How a column default is written in the source. The rule mirrors `parseDefault` in sqlgen.ts: in SQL
+ * (DDL, a live catalog) text that is not a literal is an expression of the database; ORMs store most
+ * string defaults WITHOUT their quotes (Prisma `@default("draft")`, Rails `default: "draft"`,
+ * Sequelize `defaultValue: 'draft'` are all `draft`), so there a bare word is a string, and only
+ * explicitly wrapped SQL (`dbgenerated("…")`, `sa.text("…")`, `sql\`…\``, `() => '…'`) is SQL.
+ */
+export interface DefaultSyntax {
+  /** Read from SQL: unrecognised text is a SQL expression. */
+  sql: boolean;
+  /**
+   * Read from a Prisma schema: the parser keeps `@default("…")` values without quotes and marks
+   * `dbgenerated(…)`, `now()`, `uuid()`, `cuid()`… as `generated`.
+   */
+  prisma: boolean;
+  /** Read from a Prisma schema only (no SQL migration merged in): a String default is always a string. */
+  prismaOnly?: boolean;
+}
+
+/** `DefaultSyntax` of the columns of `e` (sqlgen's `isNative` without the engine check: codegen keeps the engine). */
+export function defaultSyntax(e: Pick<Entity, 'sources'>): DefaultSyntax {
+  const prisma = (s: SourceKind) => s === 'prisma' || s === 'zenstack';
+  return { sql: e.sources.length > 0 && e.sources.every((s) => s === 'sql'), prisma: e.sources.some(prisma), prismaOnly: e.sources.length > 0 && e.sources.every(prisma) };
+}
+
+/**
+ * `json` columns of the textual `json` type rather than `jsonb`. Prisma's (and ZenStack's) `Json`
+ * scalar is `jsonb` on PostgreSQL; elsewhere a type spelled `json` (`sa.JSON`, `t.json`, `DataTypes.JSON`)
+ * is the `json` type.
+ */
+export function isPlainJson(t: LogicalType, sources: readonly SourceKind[]): boolean {
+  if (t.kind !== 'json') return false;
+  const raw = t.raw.trim();
+  if (raw === 'Json' && (sources.includes('prisma') || sources.includes('zenstack'))) return false;
+  return /^json$/i.test(raw);
+}
+
+/** SQL written inside an ORM wrapper (copied from sqlgen.ts `unwrapSql`, plus Laravel `DB::raw` and Ruby `-> { "…" }`). */
+function unwrapSql(s: string): string | undefined {
+  const m =
+    /^(?:dbgenerated|(?:sa\.|sqlalchemy\.)?text|(?:sequelize\.)?literal|knex\.raw|db\.raw|DB::raw|raw)\s*\(\s*(["'`])([\s\S]*)\1\s*\)$/i.exec(s) ??
+    /^\(\s*\)\s*=>\s*(["'`])([\s\S]*)\1$/.exec(s) ??
+    /^->\s*\{\s*(["'])([\s\S]*)\1\s*\}$/.exec(s) ??
+    /^sql\s*(`)([\s\S]*)`$/.exec(s);
+  return m && !m[2].includes('${') ? m[2] : undefined;
+}
+
+/**
+ * Normalises `column.default` (SQL, ORM or language literal) for `col`. `syntax` says whether
+ * unrecognised text is SQL (DDL) or an ORM literal; the default (SQL) suits models read from DDL.
+ */
+export function normalizeDefault(c: Column, col: Pick<GenColumn, 'type' | 'enum'>, syntax: DefaultSyntax = { sql: true, prisma: false }): GenDefault | undefined {
+  const t = col.type;
+  const raw = c.default;
+  if (raw === undefined) {
+    if (!c.generated || t.array || t.autoIncrement) return undefined;
+    if (t.kind === 'uuid') return { kind: 'uuid' };
+    // Prisma `@default(uuid())` / `@default(cuid())` on a String: the parser records `generated` only.
+    if (syntax.prisma && (t.kind === 'string' || t.kind === 'text' || t.kind === 'char')) return { kind: 'uuid', guessed: true };
     return undefined;
   }
-  // Strip PostgreSQL casts (`'pending'::order_status`) and wrapping parentheses (`(now())`, `(0)`).
-  let s = raw;
-  for (let i = 0; i < 3; i++) {
+  const stringLike = (t.kind === 'string' || t.kind === 'text' || t.kind === 'char') && !t.array;
+  // Prisma literals: the parser removed the quotes of `@default("…")`, and a String field only takes strings.
+  if (syntax.prismaOnly && !c.generated && stringLike) return { kind: 'string', value: raw };
+  let s = raw.trim();
+  if (!s) return !syntax.sql && LITERAL_KINDS.has(t.kind) && !t.array ? { kind: 'string', value: '' } : undefined;
+  // `dbgenerated()` / `now()` of a Prisma schema are SQL.
+  let sql = syntax.sql || (syntax.prisma && !!c.generated);
+  // Strip PostgreSQL casts (`'pending'::order_status`), wrapping parentheses (`(now())`, `(0)`) and SQL wrappers.
+  for (let i = 0; i < 4; i++) {
     const before = s;
     s = s.replace(/::\s*[\w ."]+(?:\[\])?(?:\(\d+(?:,\s*\d+)?\))?$/i, '').trim();
     if (/^\((.*)\)$/s.test(s) && balanced(s.slice(1, -1))) s = s.slice(1, -1).trim();
-    const text = /^(?:sa\.)?text\s*\(\s*(['"])(.*)\1\s*\)$/s.exec(s);
-    if (text) s = text[2].trim();
-    const sqlTag = /^sql`(.*)`$/s.exec(s);
-    if (sqlTag) s = sqlTag[1].trim();
-    // TypeORM raw SQL defaults: `default: () => 'CURRENT_TIMESTAMP'`.
-    const arrow = /^\(\s*\)\s*=>\s*(['"`])(.*)\1$/s.exec(s);
-    if (arrow) s = arrow[2].trim();
+    const wrapped = unwrapSql(s);
+    if (wrapped !== undefined) {
+      s = wrapped.trim();
+      sql = true;
+    }
     if (s === before) break;
   }
-  if (NOW.test(s)) return { kind: 'now' };
-  if (UUID_EXPR.test(s)) return { kind: 'uuid', expression: s };
-  if (/^(?:null|none|nil)$/i.test(s)) return { kind: 'null' };
+  return refineDefault(classify(s, raw.trim(), col, sql, syntax), t);
+}
+
+function classify(s: string, raw: string, col: Pick<GenColumn, 'type' | 'enum'>, sql: boolean, syntax: DefaultSyntax): GenDefault {
+  const t = col.type;
+  // Factories: `() => crypto.randomUUID()`, `() => uuidv4()`, Python `lambda: str(uuid.uuid4())`.
+  const factory = !sql ? /^(?:\(\s*\)\s*=>|lambda\s*:)\s*([\s\S]+)$/.exec(s) : null;
+  const code = factory ? factory[1].trim().replace(/^str\s*\(([\s\S]*)\)$/, '$1').trim() : s;
+  const key = code.toLowerCase().replace(/\s+/g, '');
+  const call = key.replace(/\(\d*\)$/, '');
+  if (NOW.test(code)) return { kind: 'now' };
+  // `uuid()` is a database function in SQL (MySQL) but Prisma's application-side generator.
+  if (UUID_EXPR.test(code)) return factory || (syntax.prisma && !sql && /^uuid\s*\(/i.test(code)) ? { kind: 'uuid' } : { kind: 'uuid', expression: code };
+  if (APP_UUID.has(call)) return { kind: 'uuid' };
+  if (APP_GENERATED.has(call) && call !== key) return { kind: 'unsupported', text: raw, reason: 'generated by the application' };
+  if (factory) return { kind: 'unsupported', text: raw, reason: 'computed by application code' };
+  if (/^(?:null|none|nil|undefined)$/i.test(s)) return { kind: 'null' };
   if (/^(?:true|false)$/i.test(s)) return { kind: 'boolean', value: /^true$/i.test(s) };
-  if (col.type.kind === 'boolean' && /^(?:'[tf01]'|[01]|b'[01]')$/i.test(s)) return { kind: 'boolean', value: /[t1]/i.test(s) };
-  const quoted = /^(['"])((?:\\.|(?!\1).|\1\1)*)\1$/s.exec(s);
+  // SQLAlchemy `server_default=sa.true()` / `sa.false()`.
+  const saBool = /^(?:(?:sa|sqlalchemy|sql|expression)\.)+(true|false)\s*\(\s*\)$/i.exec(s);
+  if (saBool) return { kind: 'boolean', value: saBool[1].toLowerCase() === 'true' };
+  if (t.kind === 'boolean' && /^(?:'[tf01]'|[01]|b'[01]')$/i.test(s)) return { kind: 'boolean', value: /[t1]/i.test(s) };
+  const quoted = /^(['"])((?:\\.|(?!\1).|\1\1)*)\1$/s.exec(s) ?? (!sql ? /^(`)([^`$\\]*)`$/.exec(s) : null);
   if (quoted) {
     const q = quoted[1];
-    const value = quoted[2].split(q + q).join(q).replace(/\\(['"\\])/g, '$1');
-    if (isNumeric(col.type) && /^-?\d+(?:\.\d+)?$/.test(value)) return { kind: 'number', value: Number(value), text: value };
-    if (col.type.kind === 'boolean' && /^(?:true|false|t|f)$/i.test(value)) return { kind: 'boolean', value: /^t/i.test(value) };
+    let value = quoted[2].split(q + q).join(q);
+    // Backslash escapes are code (`"it\"s"`); in SQL a backslash is a plain character.
+    if (!sql || q === '"') value = value.replace(/\\(['"\\])/g, '$1');
+    if (isNumeric(t) && /^-?\d+(?:\.\d+)?$/.test(value)) return { kind: 'number', value: Number(value), text: value };
+    if (t.kind === 'boolean' && /^(?:true|false|t|f)$/i.test(value)) return { kind: 'boolean', value: /^t/i.test(value) };
     return { kind: 'string', value };
   }
   if (/^-?\d+(?:\.\d+)?(?:e[+-]?\d+)?$/i.test(s)) {
-    if (col.type.kind === 'boolean' && /^[01]$/.test(s)) return { kind: 'boolean', value: s === '1' };
+    if (t.kind === 'boolean' && /^[01]$/.test(s)) return { kind: 'boolean', value: s === '1' };
     return { kind: 'number', value: Number(s), text: s };
   }
   // Bare enum values (Prisma `@default(USER)`, Ruby `:draft`, Python `Status.DRAFT`).
@@ -590,7 +699,52 @@ export function normalizeDefault(c: Column, col: Pick<GenColumn, 'type' | 'enum'
     const hit = col.enum.values.find((v) => v === bare) ?? col.enum.values.find((v) => v.toLowerCase() === bare.toLowerCase());
     if (hit !== undefined) return { kind: 'string', value: hit };
   }
-  return { kind: 'expression', sql: s };
+  if (sql || SQL_KEYWORDS.test(s) || /^nextval\s*\(/i.test(s)) return { kind: 'expression', sql: s };
+  // ORM literals stored without quotes.
+  if (t.kind === 'json' && !t.array) {
+    if (/^(?:dict|object|map|hash|\{\})$/.test(call) || s === '{}') return { kind: 'json', text: '{}' };
+    if (/^(?:list|array|\[\])$/.test(call) || s === '[]') return { kind: 'json', text: '[]' };
+    const json = jsonText(s);
+    if (json !== undefined) return { kind: 'json', text: json };
+  }
+  if (t.array && (/^(?:list|array|\[\]|\{\})$/.test(call) || s === '[]' || s === '{}')) return { kind: 'emptyArray' };
+  if (LITERAL_KINDS.has(t.kind) && !t.array) {
+    // A bare word is a string the ORM stored without quotes, unless it looks like code
+    // (`Status.DRAFT`, `uuid.uuid4`, a call, a Ruby symbol).
+    // Prisma keeps any string literal unquoted (`it's "quoted"`).
+    if ((syntax.prisma && !/\w\(/.test(s)) || (/^[\w .@/:+-]+$/.test(s) && !/\w\(/.test(s) && !/^:/.test(s) && !/^[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)+$/.test(s))) {
+      return { kind: 'string', value: s };
+    }
+  }
+  return { kind: 'unsupported', text: raw, reason: 'not a recognised literal' };
+}
+
+/** Adapts a default to the column type: JSON documents, empty arrays, numbers / booleans of text columns. */
+function refineDefault(d: GenDefault, t: LogicalType): GenDefault {
+  const stringLike = (t.kind === 'string' || t.kind === 'text' || t.kind === 'char') && !t.array;
+  if (t.array) {
+    if (d.kind === 'string' && (d.value === '{}' || d.value === '[]')) return { kind: 'emptyArray' };
+    if (d.kind === 'expression' && /^array\s*\[\s*\]$/i.test(d.sql)) return { kind: 'emptyArray' };
+    if (d.kind === 'json' && d.text === '[]') return { kind: 'emptyArray' };
+    return d;
+  }
+  if (t.kind === 'json' && d.kind === 'string') {
+    const json = jsonText(d.value);
+    if (json !== undefined) return { kind: 'json', text: json };
+  }
+  if (stringLike && d.kind === 'number') return { kind: 'string', value: d.text };
+  if (stringLike && d.kind === 'boolean') return { kind: 'string', value: String(d.value) };
+  return d;
+}
+
+/** Compact JSON text of a JSON document (`{ "a": 1 }` → `{"a":1}`), `undefined` when `s` is not one. */
+function jsonText(s: string): string | undefined {
+  if (!/^\s*[[{]/.test(s)) return undefined;
+  try {
+    return JSON.stringify(JSON.parse(s));
+  } catch {
+    return undefined;
+  }
 }
 
 function balanced(s: string): boolean {
@@ -665,11 +819,74 @@ export function identifier(name: string, prefix = '_'): string {
  * `users`), else the PascalCase singular of the table name (`order_items` → `OrderItem`).
  */
 export function modelBaseName(t: GenTable): string {
+  const declared = declaredModelName(t);
+  if (declared) return declared;
   const model = t.entity.modelNames.map((m) => shortName(m)).find((m) => /^[A-Za-z_]\w*$/.test(m));
-  if (model && /^[A-Z]/.test(model)) return model;
   const from = model ?? t.name;
   const name = pascalCase(singularize(from)) || pascalCase(from);
   return identifier(name || 'Table', 'T');
+}
+
+/** The class / model name the source declares for `t` (an ORM model name usable as a class name), if any. */
+export function declaredModelName(t: GenTable): string | undefined {
+  const model = t.entity.modelNames.map((m) => shortName(m)).find((m) => /^[A-Za-z_]\w*$/.test(m));
+  return model && /^[A-Z]/.test(model) ? model : undefined;
+}
+
+const isPrismaSource = (k: SourceKind) => k === 'prisma' || k === 'zenstack';
+
+/** Prisma's own model name of a table read from a Prisma schema, kept verbatim (`model user_role_log`). */
+export function prismaModelName(t: GenTable): string | undefined {
+  if (!t.entity.sources.some(isPrismaSource)) return undefined;
+  return t.entity.modelNames.map((m) => shortName(m)).find((m) => /^[A-Za-z][A-Za-z0-9_]*$/.test(m));
+}
+
+/**
+ * Prisma's own name of an enum (`enum Role { … @@map("user_role") }` → `Role`): the model keeps the
+ * database name only, but the Prisma fields that use the enum are typed with its Prisma name.
+ */
+export function prismaEnumName(en: GenEnum, model: SchemaModel): string | undefined {
+  for (const e of model.entities) {
+    if (!e.sources.some(isPrismaSource)) continue;
+    for (const c of e.columns) {
+      const type = c.type.trim();
+      if (c.enumRef === en.def.id && /^[A-Za-z][A-Za-z0-9_]*$/.test(type)) return type;
+    }
+  }
+  return undefined;
+}
+
+/** Type / class name of an enum: the name a Prisma schema declares, else the PascalCase of the database name. */
+export function enumBaseName(en: GenEnum, model: SchemaModel, fallbackPrefix = 'E'): { base: string; declared: boolean } {
+  const declared = prismaEnumName(en, model);
+  if (declared) return { base: declared, declared: true };
+  return { base: identifier(pascalCase(en.name) || en.name || 'Enum', fallbackPrefix), declared: false };
+}
+
+export interface NameRequest<K> {
+  key: K;
+  base: string;
+  /** The source declares this name (an ORM model / enum name): it is allocated before derived names. */
+  declared: boolean;
+  alternatives?: readonly string[];
+}
+
+/**
+ * Unique names in `scope`, the names the source declares first: a name derived from a table name
+ * never takes the name of a model the source declares (table `user_role_log` would otherwise take
+ * `UserRoleLog` and the real `model UserRoleLog` would become `UserRoleLog2`). Order is otherwise kept.
+ */
+export function takeNames<K>(scope: Scope, requests: readonly NameRequest<K>[]): Map<K, string> {
+  const out = new Map<K, string>();
+  for (const declared of [true, false]) {
+    for (const r of requests) if (r.declared === declared) out.set(r.key, scope.take(r.base, r.alternatives));
+  }
+  return out;
+}
+
+/** Model-name requests for `tables` (declared ORM names first, see `takeNames`). */
+export function modelNameRequests(tables: readonly GenTable[]): NameRequest<GenTable>[] {
+  return tables.map((t) => ({ key: t, base: modelBaseName(t), declared: !!declaredModelName(t) }));
 }
 
 /** Field name stem of a foreign key on its holder: `customer_id` → `customer`, `authorId` → `author`, else the target model. */
@@ -701,19 +918,46 @@ export function skippedTodos(s: GenSchema, what: string): string[] {
   return out;
 }
 
+/** Other control characters and line separators, escaped as `\uXXXX` (valid in JS, TS and Python strings). */
+const CONTROL = new RegExp(`[\\u0000-\\u0008\\u000b\\u000c\\u000e-\\u001f\\u007f\\u2028\\u2029]`, 'g');
+const escapeControl = (s: string) => s.replace(CONTROL, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`);
+
 /** Escapes a string for a double-quoted literal in JS / TS / Python / Prisma. */
 export function dq(value: string): string {
-  return `"${value.replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/\n/g, '\\n').replace(/\r/g, '\\r').replace(/\t/g, '\\t')}"`;
+  return `"${escapeControl(value.replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/\n/g, '\\n').replace(/\r/g, '\\r').replace(/\t/g, '\\t'))}"`;
 }
 
 /** Escapes a string for a single-quoted JS / TS literal. */
 export function sq(value: string): string {
-  return `'${value.replace(/\\/g, '\\\\').replace(/'/g, "\\'").replace(/\n/g, '\\n').replace(/\r/g, '\\r').replace(/\t/g, '\\t')}'`;
+  return `'${escapeControl(value.replace(/\\/g, '\\\\').replace(/'/g, "\\'").replace(/\n/g, '\\n').replace(/\r/g, '\\r').replace(/\t/g, '\\t'))}'`;
+}
+
+/**
+ * Python docstring (`"""…"""`, line breaks kept) that stays valid whatever the text holds: every
+ * backslash and double quote is escaped, so a trailing `"`, a trailing `\` or a `"""` inside cannot
+ * end the string early.
+ */
+export function pyDocstring(text: string): string {
+  const body = escapeControl(text.replace(/\r\n?/g, '\n').replace(/\\/g, '\\\\').replace(/"/g, '\\"'));
+  return `"""${body}"""`;
+}
+
+/** Python literal of a JSON value (`{"a": true, "b": null}` → `{"a": True, "b": None}`). */
+export function pyLiteral(value: unknown): string {
+  if (value === null || value === undefined) return 'None';
+  if (value === true) return 'True';
+  if (value === false) return 'False';
+  if (typeof value === 'number') return Number.isFinite(value) ? String(value) : 'None';
+  if (typeof value === 'string') return dq(value);
+  if (Array.isArray(value)) return `[${value.map(pyLiteral).join(', ')}]`;
+  return `{${Object.entries(value as Record<string, unknown>)
+    .map(([k, v]) => `${dq(k)}: ${pyLiteral(v)}`)
+    .join(', ')}}`;
 }
 
 /** Comment text made safe for a single-line comment. */
 export function oneLine(text: string): string {
-  return text.replace(/\s+/g, ' ').replace(/\*\//g, '* /').trim();
+  return text.replace(CONTROL, ' ').replace(/\s+/g, ' ').replace(/\*\//g, '* /').trim();
 }
 
 /** Pads lines of a table-like block to aligned columns (Prisma style). Single-cell rows (comments) are not aligned. */
