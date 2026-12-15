@@ -4,6 +4,11 @@
  *
  *   dbnext scan <dir> [--format md|mermaid|dbml|plantuml|json|html] [--source-link-base URL] [--out file]
  *   dbnext mcp [dir]   (Model Context Protocol server on stdio, see mcp.ts)
+ *   dbnext lint <dir> …   (Schema Doctor, see lint.ts)
+ *   dbnext seed <dir> …   (sample data, see seed.ts)
+ *   dbnext generate <target> <dir> …   (Prisma, Drizzle, SQLAlchemy…, see generate.ts)
+ *   dbnext sql <dir> [--dialect …] [--out file]                      (src/cli/sql.ts)
+ *   dbnext diff <dirA> <dirB> [--format md|sql|json] [--exit-code]   (src/cli/diff.ts)
  */
 
 import { mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
@@ -20,6 +25,8 @@ import { runMcp } from './mcp';
 import { runLint } from './lint';
 import { seedCommand } from './seed';
 import { generateCommand } from './generate';
+import { diffCommand } from './diff';
+import { sqlCommand } from './sql';
 
 const FORMATS = ['md', 'mermaid', 'dbml', 'plantuml', 'json', 'html'] as const;
 type Format = (typeof FORMATS)[number];
@@ -31,6 +38,8 @@ const USAGE = `Usage: dbnext scan <dir> [--format md|mermaid|dbml|plantuml|json|
        dbnext lint <dir> [--format text|json|sarif] [--fail-on error|warning|info|never] [--out file]
        dbnext seed <dir> [--rows n] [--seed n] [--dialect d] [--format sql|json] [--out file]  (see dbnext seed --help)
        dbnext generate <target> <dir> [--out file]   (dbnext generate --help lists targets)
+       dbnext sql <dir> [--dialect postgresql|mysql|sqlite|sqlserver] [--out file]
+       dbnext diff <dirA> <dirB> [--format md|sql|json] [--dialect …] [--exit-code] [--out file]
 
   --format, -f  Output format (default: md); html is a self-contained interactive map
   --out, -o     Write to a file instead of stdout
@@ -118,6 +127,8 @@ export function main(argv: string[]): number | Promise<number> {
   if (cmd === 'lint') return runLint(args, (root) => scanDirectory(root));
   if (cmd === 'seed') return seedCommand(args, (root) => scanDirectory(root));
   if (cmd === 'generate') return generateCommand(args, (root) => scanDirectory(root));
+  if (cmd === 'sql') return sqlCommand(args, scanDirectory);
+  if (cmd === 'diff') return diffCommand(args, scanDirectory);
   if (cmd !== 'scan') {
     process.stderr.write(`dbnext: unknown command '${cmd}'\n\n${USAGE}`);
     return 1;

@@ -76,6 +76,7 @@ class App {
   private readonly query: QueryModes;
   private readonly diffView = new DiffView({
     onCopyMarkdown: () => post({ type: 'copyDiffMarkdown' }),
+    onCopyMigration: (dialect) => post({ type: 'copyDiffMigration', dialect }),
     onClose: () => this.diffView.hide(),
   });
   private readonly timeMachine: TimeMachine;

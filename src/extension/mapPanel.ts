@@ -32,6 +32,7 @@ export interface MapHost {
   /** Schema Doctor findings for the current model (empty when linting is disabled). */
   getLintFindings?(): readonly LintFinding[];
   generateCode(entityIds?: string[]): Promise<void>;
+  copyDiffMigration(dialect: unknown): Promise<void>;
 }
 
 export interface ShowOptions {
@@ -217,6 +218,9 @@ export class MapPanel implements vscode.Disposable {
         break;
       case 'copyDiffMarkdown':
         void this.host.copyDiffMarkdown();
+        break;
+      case 'copyDiffMigration':
+        void this.host.copyDiffMigration(m.dialect);
         break;
       case 'showLog':
         this.host.runCommand('dbnext.showLog');

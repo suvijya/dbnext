@@ -305,6 +305,18 @@
         "icon": "$(copy)"
       },
       {
+        "command": "dbnext.exportSqlDdl",
+        "title": "Export Schema as SQL DDL…",
+        "category": "DBNext",
+        "icon": "$(database)"
+      },
+      {
+        "command": "dbnext.generateMigrationSql",
+        "title": "Generate Migration SQL from Diff",
+        "category": "DBNext",
+        "icon": "$(diff)"
+      },
+      {
         "command": "dbnext.diffWithLiveDatabase",
         "title": "Compare with Live Database (read-only)",
         "category": "DBNext",
@@ -457,6 +469,11 @@
           "command": "dbnext.exportHtml",
           "when": "view == dbnext.schema",
           "group": "export@5"
+        },
+        {
+          "command": "dbnext.exportSqlDdl",
+          "when": "view == dbnext.schema",
+          "group": "export@6"
         }
       ],
       "view/item/context": [
