@@ -29,6 +29,7 @@ CREATE TABLE IF NOT EXISTS old_logs (
 -- ── Changed tables ──
 
 -- posts: rebuilt (column types, columns), as documented at https://www.sqlite.org/lang_altertable.html#otheralter
+-- Triggers on posts are dropped with it and views using it may need recreating: DBNext does not model them.
 CREATE TABLE new_posts (
   id integer NOT NULL PRIMARY KEY,
   author_id integer NOT NULL,
@@ -44,6 +45,7 @@ ALTER TABLE new_posts RENAME TO posts;
 CREATE INDEX posts_title_idx ON posts (title);
 
 -- users: rebuilt (column types, nullability, defaults, enum values, unique constraints, columns), as documented at https://www.sqlite.org/lang_altertable.html#otheralter
+-- Triggers on users are dropped with it and views using it may need recreating: DBNext does not model them.
 CREATE TABLE new_users (
   id integer NOT NULL PRIMARY KEY AUTOINCREMENT,
   email varchar(100) NOT NULL,
@@ -67,6 +69,17 @@ DROP TABLE tags;
 -- WARNING: destroys data. Left commented out because logs was probably renamed to old_logs (see above):
 -- DROP TABLE logs;
 
+-- ── Check foreign keys ──
+
+-- Lists the rows whose foreign keys no longer match, then rolls everything back if there are any.
 PRAGMA foreign_key_check;
+CREATE TEMP TABLE dbnext_fk_check (violations INTEGER);
+CREATE TEMP TRIGGER dbnext_fk_check_abort BEFORE INSERT ON dbnext_fk_check WHEN NEW.violations > 0
+BEGIN
+  SELECT RAISE(ROLLBACK, 'DBNext migration rolled back: foreign key violations (see PRAGMA foreign_key_check)');
+END;
+INSERT INTO dbnext_fk_check SELECT COUNT(*) FROM pragma_foreign_key_check;
+DROP TABLE dbnext_fk_check;
+
 COMMIT;
 PRAGMA foreign_keys = ON;

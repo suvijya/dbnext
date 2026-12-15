@@ -512,7 +512,7 @@ function splitTop(s: string, sep: string): string[] {
 /**
  * Column type for CREATE TABLE in `dialect`. Never includes the auto-increment clause: use
  * `identityColumnSql` for `autoIncrement` columns. Arrays are native in PostgreSQL only; other
- * dialects store them as JSON (`json`, `text`, `nvarchar(max)`). `unknown` renders as `text`
+ * dialects store them as JSON (`json`, `text`, `nvarchar(max)`). `unknown` renders as `text` (`nvarchar(max)` in SQL Server)
  * (callers can fall back to `t.raw` when they know it is valid in the target dialect).
  */
 export function sqlType(t: LogicalType, dialect: SqlDialect, options: SqlTypeOptions = {}): string {
@@ -583,7 +583,9 @@ function scalarSql(t: LogicalType, dialect: SqlDialect, options: SqlTypeOptions)
     case 'objectid':
       return lite ? 'text' : 'char(24)';
     case 'unknown':
-      return 'text';
+      // SQL Server's legacy `text` cannot be compared, sorted or indexed: nvarchar(max) can (callers
+      // narrow it to nvarchar(450) for keys and indexes).
+      return dialect === 'sqlserver' ? 'nvarchar(max)' : 'text';
   }
 }
 

@@ -29,7 +29,6 @@ import {
   declaredFkName,
   dependencyOrder,
   fitName,
-  fkAction,
   isConstraintRelation,
   isSqlTable,
 } from './sqlgen';
@@ -204,6 +203,8 @@ class MigrationBuilder {
   private readonly pre: string[] = [];
   private readonly warnings: string[] = [];
   private mssqlLookups = false;
+  /** MySQL keys and indexes added inside a primary key change's ALTER TABLE (not again in step 7). */
+  private readonly withPk = new Set<IndexDef | UniqueDef>();
   private sqliteDropColumn = false;
 
   constructor(
@@ -289,9 +290,26 @@ class MigrationBuilder {
           ['COMMIT TRANSACTION;'],
         ];
       case 'sqlite':
+        // Steps 1-2 and 10-12 of https://www.sqlite.org/lang_altertable.html#otheralter. SQL has no IF,
+        // so a temporary trigger turns a non-empty foreign_key_check into a ROLLBACK of the whole script.
         return [
           ['PRAGMA foreign_keys = OFF;', 'BEGIN TRANSACTION;', ''],
-          ['PRAGMA foreign_key_check;', 'COMMIT;', 'PRAGMA foreign_keys = ON;'],
+          [
+            '-- ── Check foreign keys ──',
+            '',
+            '-- Lists the rows whose foreign keys no longer match, then rolls everything back if there are any.',
+            'PRAGMA foreign_key_check;',
+            'CREATE TEMP TABLE dbnext_fk_check (violations INTEGER);',
+            'CREATE TEMP TRIGGER dbnext_fk_check_abort BEFORE INSERT ON dbnext_fk_check WHEN NEW.violations > 0',
+            'BEGIN',
+            "  SELECT RAISE(ROLLBACK, 'DBNext migration rolled back: foreign key violations (see PRAGMA foreign_key_check)');",
+            'END;',
+            'INSERT INTO dbnext_fk_check SELECT COUNT(*) FROM pragma_foreign_key_check;',
+            'DROP TABLE dbnext_fk_check;',
+            '',
+            'COMMIT;',
+            'PRAGMA foreign_keys = ON;',
+          ],
         ];
       case 'mysql':
         return [[], []];
@@ -342,6 +360,9 @@ class MigrationBuilder {
       }
     }
 
+    // A primary key cannot be dropped while foreign keys use it: those are dropped first and added back.
+    if (this.d !== 'sqlite') this.pkDependents(changed, fkChanges, persisting);
+
     // 1. foreign keys that go away or change, before the columns and tables they use
     if (this.d !== 'sqlite') for (const r of fkChanges.drop) this.emit('dropFks', ...this.dropForeignKey(r));
 
@@ -364,8 +385,8 @@ class MigrationBuilder {
     // 7. new indexes and unique constraints
     for (const p of changed) {
       if (rebuild.has(p.after.id)) continue;
-      for (const i of p.indexesAdded) this.emit('addIndexes', this.to.createIndexSql(p.after, i));
-      for (const u of p.uniquesAdded) this.emit('addIndexes', ...this.addUnique(p.after, u));
+      for (const i of p.indexesAdded) if (!this.withPk.has(i)) this.emit('addIndexes', this.to.createIndexSql(p.after, i));
+      for (const u of p.uniquesAdded) if (!this.withPk.has(u) && !(u.index && this.withPk.has(u.index))) this.emit('addIndexes', ...this.addUnique(p.after, u));
     }
 
     // 8. new foreign keys
@@ -499,8 +520,10 @@ class MigrationBuilder {
    * removed tables lose theirs with the table.
    */
   private foreignKeyChanges(persisting: ReadonlySet<string>): { drop: Relation[]; add: Relation[]; inferred: Relation[] } {
-    const sig = (r: Relation) =>
-      [r.to, r.toColumns.map(lower).join(','), fkAction(r.onDelete, this.d) ?? '', fkAction(r.onUpdate, this.d) ?? '', lower(declaredFkName(r) ?? '')].join('|');
+    const sig = (w: SqlWriter, r: Relation) => {
+      const actions = w.fkActions(r);
+      return [r.to, r.toColumns.map(lower).join(','), actions.onDelete ?? '', actions.onUpdate ?? '', lower(declaredFkName(r) ?? '')].join('|');
+    };
     const eligible = (w: SqlWriter, r: Relation | undefined) => !!r && isConstraintRelation(r) && isSqlTable(w.entity(r.from)) && isSqlTable(w.entity(r.to));
     const before = new Map<string, Relation>();
     for (const r of this.from.model.relations) before.set(relationKey(r), r);
@@ -513,12 +536,43 @@ class MigrationBuilder {
       const eb = eligible(this.from, b);
       const ea = eligible(this.to, a);
       const fromId = (a ?? b)!.from;
-      if (eb && ea && sig(b!) === sig(a!)) continue;
+      if (eb && ea && sig(this.from, b!) === sig(this.to, a!)) continue;
       if (eb && persisting.has(b!.from) && !this.goesWithColumns(this.to.entity(b!.from)!, b!.fromColumns)) out.drop.push(b!);
       if (ea && persisting.has(fromId)) out.add.push(a!);
       if (!ea && a && a.kind === 'inferred' && a.cardinality !== 'many-to-many' && !b && isSqlTable(this.to.entity(a.from))) out.inferred.push(a);
     }
     return out;
+  }
+
+  /**
+   * Foreign keys (from any table, this one included) referencing a primary key that changes: every
+   * engine refuses to drop a key that a foreign key depends on (PostgreSQL `items_pkey`, MySQL
+   * `PRIMARY`, SQL Server `PK__items__…`). They join the foreign keys dropped first and, when they
+   * still exist afterwards, the ones added at the end (once the new key or unique constraint exists).
+   */
+  private pkDependents(changed: readonly TablePlan[], fk: { drop: Relation[]; add: Relation[] }, persisting: ReadonlySet<string>): void {
+    const tables = new Map(changed.filter((p) => p.pkChanged && this.from.primaryKey(p.before).length).map((p) => [p.before.id, p]));
+    if (!tables.size) return;
+    const dropping = new Set(fk.drop.map(relationKey));
+    const adding = new Set(fk.add.map(relationKey));
+    const after = new Map(this.to.model.relations.map((r) => [relationKey(r), r]));
+    for (const r of this.from.model.relations) {
+      const p = tables.get(r.to);
+      if (!p || !isConstraintRelation(r) || !isSqlTable(this.from.entity(r.from)) || !this.from.foreignKeySql(r).sql) continue;
+      const pk = this.from.primaryKey(p.before).map((c) => c.name);
+      if (setKey(r.toColumns.length ? r.toColumns : pk) !== setKey(pk)) continue;
+      const key = relationKey(r);
+      if (!dropping.has(key)) {
+        fk.drop.push(r);
+        dropping.add(key);
+      }
+      const back = after.get(key);
+      if (back && !adding.has(key) && persisting.has(back.from) && isConstraintRelation(back) && isSqlTable(this.to.entity(back.from)) && isSqlTable(this.to.entity(back.to))) {
+        fk.add.push(back);
+        adding.add(key);
+        this.warn(`${this.from.relationText(r)} uses the primary key of ${this.label(p.before)}: it is dropped before the key changes and added back after.`);
+      }
+    }
   }
 
   /**
@@ -626,8 +680,16 @@ class MigrationBuilder {
     const table = w.table(e);
     const name = this.label(e);
     const keyed = w.keyedColumns(e);
+    const hadPk = this.from.primaryKey(p.before).length > 0;
+    const newPk = w.primaryKey(e);
+    // MySQL: an AUTO_INCREMENT column must be a key in the statement that adds it (error 1075), so a
+    // primary key change is one ALTER TABLE: drop the old key, add its new columns, add the new key.
+    const mysqlPk = this.d === 'mysql' && p.pkChanged;
+    const pkClauses: string[] = [];
+    const pkNotes: string[] = [];
 
-    if (p.pkChanged && this.from.primaryKey(p.before).length) out.push(...this.dropPrimaryKey(p.before));
+    if (p.pkChanged && hadPk && !mysqlPk) out.push(...this.dropPrimaryKey(p.before));
+    if (mysqlPk && hadPk) pkClauses.push('DROP PRIMARY KEY');
 
     for (const [r, x] of p.renames) {
       this.warn(`${name}.${r.name} -> ${name}.${x.name} looks like a column rename: the rename is suggested in a comment and DROP COLUMN ${r.name} is left commented out.`);
@@ -649,8 +711,37 @@ class MigrationBuilder {
         pre.push(this.note(`NOT NULL without a default: fails if ${e.name} already has rows.`));
       }
       const add = this.d === 'sqlserver' ? 'ADD' : 'ADD COLUMN';
+      if (mysqlPk && (newPk.includes(c) || w.logical(e, c).autoIncrement)) {
+        pkNotes.push(...pre);
+        pkClauses.push(`${add} ${col.sql}`);
+        continue;
+      }
       out.push([...pre, `ALTER TABLE ${table} ${add} ${col.sql};`].join('\n'));
       if (this.d === 'postgresql' && c.comment?.trim()) out.push(w.columnCommentSql(e, c, c.comment.trim()));
+    }
+    if (mysqlPk) {
+      if (newPk.length) pkClauses.push(`ADD PRIMARY KEY (${newPk.map((c) => w.ident(c.name)).join(', ')})`);
+      // The table's new keys and indexes too: a foreign key whose index was the old primary key needs
+      // its replacement in the same statement (error 1553), e.g. UNIQUE (cat_id, pos) for (cat_id, pos).
+      const removed = new Set(p.removed.map((c) => lower(c.name)));
+      const ready = new Set([
+        ...p.before.columns.filter((c) => !removed.has(lower(c.name))).map((c) => lower(c.name)),
+        ...p.added.filter((c) => newPk.includes(c) || w.logical(e, c).autoIncrement).map((c) => lower(c.name)),
+      ]);
+      const usable = (cols: readonly string[]) => cols.every((c) => ready.has(lower(c)));
+      for (const u of p.uniquesAdded) {
+        if (!usable(u.columns) || (u.index && this.withPk.has(u.index))) continue;
+        pkClauses.push(u.index ? `ADD ${w.inlineIndexSql(e, u.index)}` : `ADD UNIQUE (${u.columns.map((c) => w.ident(c)).join(', ')})`);
+        this.withPk.add(u);
+        if (u.index) this.withPk.add(u.index);
+      }
+      for (const i of p.indexesAdded) {
+        if (!usable(i.columns) || this.withPk.has(i)) continue;
+        pkClauses.push(`ADD ${w.inlineIndexSql(e, i)}`);
+        this.withPk.add(i);
+      }
+      // Before the other changes: dropping a column of the old key would drop the key with it.
+      if (pkClauses.length) out.unshift([...pkNotes, `ALTER TABLE ${table}\n  ${pkClauses.join(',\n  ')};`].join('\n'));
     }
 
     for (const c of p.changed) out.push(...this.alterColumn(p, c, keyed, changedEnums));
@@ -666,10 +757,7 @@ class MigrationBuilder {
       }
     }
 
-    if (p.pkChanged) {
-      const pk = w.primaryKey(e);
-      if (pk.length) out.push(`ALTER TABLE ${table} ADD PRIMARY KEY (${pk.map((c) => w.ident(c.name)).join(', ')});`);
-    }
+    if (p.pkChanged && !mysqlPk && newPk.length) out.push(`ALTER TABLE ${table} ADD PRIMARY KEY (${newPk.map((c) => w.ident(c.name)).join(', ')});`);
     if (out.length) out.unshift(this.note(`${name}`));
     return out.length ? [out.join('\n')] : [];
   }
@@ -791,10 +879,20 @@ class MigrationBuilder {
     const name = w.bareName(e);
     const temp = `new_${name}`;
     const reasons = this.rebuildReasons(p);
-    const fks = w.model.relations.filter((r) => r.from === e.id && isConstraintRelation(r) && isSqlTable(w.entity(r.to)) && w.foreignKeySql(r).sql);
+    // Every foreign key of the table is recreated, those to tables defined outside the workspace too
+    // (by name): the rebuild must not drop a constraint silently.
+    const fks: Relation[] = [];
+    for (const r of w.model.relations) {
+      if (r.from !== e.id || !isConstraintRelation(r)) continue;
+      const target = w.entity(r.to);
+      const fk = isSqlTable(target) ? w.foreignKeySql(r) : target?.external ? w.foreignKeySql(r, { externalTargets: true }) : { reason: `${target?.name ?? r.to} is not a table` };
+      if (fk.sql) fks.push(r);
+      else this.warn(`${w.relationText(r)}: the rebuild of ${this.label(e)} cannot recreate this foreign key (${fk.reason}).`);
+    }
     const lines: string[] = [
       this.note(`${this.label(e)}: rebuilt (${reasons}), as documented at https://www.sqlite.org/lang_altertable.html#otheralter`),
-      ...w.createTableSql(e, { name: temp, foreignKeys: fks, comments: true }),
+      this.note(`Triggers on ${e.name} are dropped with it and views using it may need recreating: DBNext does not model them.`),
+      ...w.createTableSql(e, { name: temp, foreignKeys: fks, comments: true, externalTargets: true }),
     ];
 
     const before = new Map(p.before.columns.map((c) => [lower(c.name), c]));
