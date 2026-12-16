@@ -1,0 +1,90 @@
+name: Release
+
+# Push a version tag (e.g. `git tag -a v0.3.1 -m "DBNext 0.3.1" && git push origin v0.3.1`) to test, package and
+# publish that version to the VS Code Marketplace, Open VSX and GitHub Releases. The tag must match package.json.
+# Run it by hand (Actions → Release → Run workflow) for a dry run: it tests and packages, and publishes nothing.
+#
+# One-time setup:
+# - VS Code Marketplace: a Trusted Publishing policy on the "suvijya" publisher (owner suvijya, repository dbnext,
+#   workflow release.yml, no environment). No token is stored; the job signs in with GitHub's OIDC token.
+# - Open VSX: the repository secret OVSX_PAT (an access token from https://open-vsx.org/user-settings/tokens).
+
+on:
+  push:
+    tags: ['v*.*.*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write # create the GitHub release
+      id-token: write # VS Code Marketplace Trusted Publishing
+    env:
+      PUBLISH: ${{ github.event_name == 'push' }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+
+      - name: Read the version
+        run: |
+          version=$(node -p "require('./package.json').version")
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+          echo "VSIX=dbnext-$version.vsix" >> "$GITHUB_ENV"
+          if [ "$PUBLISH" = true ] && [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match the package.json version $version"
+            exit 1
+          fi
+          # The release notes are this version's CHANGELOG section, without its heading.
+          awk -v h="## $version" '$0 == h { on = 1; next } on && /^## / { exit } on' CHANGELOG.md > "$RUNNER_TEMP/notes.md"
+          if [ ! -s "$RUNNER_TEMP/notes.md" ]; then
+            echo "::error::CHANGELOG.md has no '## $version' section"
+            exit 1
+          fi
+
+      - run: npm run typecheck
+      - run: npx vitest run
+
+      - name: Package
+        run: npm run package
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.VSIX }}
+          path: ${{ env.VSIX }}
+          if-no-files-found: error
+
+      # --skip-duplicate makes a re-run safe: a version that is already on a store is left alone.
+      - name: Publish to the VS Code Marketplace
+        if: env.PUBLISH == 'true'
+        run: npx --yes @vscode/vsce@4.1.1 publish --oidc --packagePath "$VSIX" --skip-duplicate
+
+      - name: Publish to Open VSX
+        if: env.PUBLISH == 'true'
+        env:
+          OVSX_PAT: ${{ secrets.OVSX_PAT }}
+        run: |
+          if [ -z "$OVSX_PAT" ]; then echo "::error::The repository secret OVSX_PAT is not set"; exit 1; fi
+          npx --yes ovsx@1.2.0 publish "$VSIX" --skip-duplicate
+
+      - name: Create the GitHub release
+        if: env.PUBLISH == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1; then
+            echo "Release $GITHUB_REF_NAME already exists; leaving it as is."
+          else
+            gh release create "$GITHUB_REF_NAME" "$VSIX" --title "DBNext $VERSION" --notes-file "$RUNNER_TEMP/notes.md" --verify-tag
+          fi
